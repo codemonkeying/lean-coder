@@ -18,6 +18,13 @@ TEST_HOME = tempfile.mkdtemp(prefix="lc-test-")
 for _k in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
     os.environ.pop(_k, None)
 os.environ["HOME"] = TEST_HOME
+# A git hook (pre-push) or a worktree exports GIT_DIR & co. Tests that build throwaway
+# repos would then write into the REAL repo (it once set core.bare=true + a test
+# [user] in lean-coder's own .git/config). Tests must only ever see their own repos.
+for _k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+           "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+           "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES"):
+    os.environ.pop(_k, None)
 # git refuses to commit without an identity; give tests one that isn't the real user's.
 os.environ.setdefault("GIT_AUTHOR_NAME", "lc-test")
 os.environ.setdefault("GIT_AUTHOR_EMAIL", "lc-test@example.invalid")
