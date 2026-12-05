@@ -86,7 +86,8 @@ TOOL = {
         "properties": {
             "action": {"type": "string",
                        "enum": ["dispatch", "models", "status", "result", "transcript",
-                                "cancel", "pause", "resume", "inject"],
+                                "cancel", "pause", "resume", "inject",
+                                "pause_all", "stop_all", "resume_all"],
                        "default": "dispatch",
                        "description": "dispatch: start a worker from task. models: list usable "
                                       "models. status: all workers, or one with pid. result/"
@@ -94,7 +95,8 @@ TOOL = {
                                       "paged (transcript needs worker_checkpoint). cancel: kill "
                                       "and discard. pause: save as a session and stop. resume: "
                                       "restart a paused, dead or capped worker. inject: send text "
-                                      "to a running worker."},
+                                      "to a running worker. pause_all / stop_all / resume_all: "
+                                      "every worker, or one taskboard's team."},
             "task": {"type": "string",
                      "description": "For dispatch: what to do and what to report back. The "
                                     "worker sees nothing else."},
@@ -103,6 +105,11 @@ TOOL = {
             "context": {"type": "string",
                         "description": "Background state the worker needs beyond the task."},
             "pid": {"type": "integer", "description": "Worker to act on."},
+            "name": {"type": "string",
+                     "description": "pause: session name to save as (default worker-<pid>)."},
+            "tools": {"type": "string",
+                      "description": "dispatch: comma list limiting the worker's tools; "
+                                     "default all of yours."},
             "text": {"type": "string",
                      "description": "inject: a correction read on its next step. resume: a new steer."},
             "model": {"type": "string",
@@ -188,9 +195,19 @@ def _governor_check(my_depth):
                         "is 0, or its budget is spent), so it cannot spawn workers. "
                         "Raise worker_max_children / "
                         "LEANCODER_WORKER_MAX_CHILDREN to grant one."), 0)
-    # Spend one from this worker's budget; the child inherits what's left after this spawn.
-    cfg.worker_child_budget = remaining - 1
+    # The child inherits what's left after this spawn. The budget itself is only SPENT
+    # (_spend_child_budget) once the launch succeeds - a failed launch costs nothing.
     return True, "", remaining - 1
+
+
+def _spend_child_budget(my_depth):
+    """Decrement this worker's child budget by one after a SUCCESSFUL launch. The
+    driver (depth 0) has no budget to spend."""
+    if my_depth <= 0:
+        return
+    cfg = _H.get("cfg")
+    remaining = int(getattr(cfg, "worker_child_budget", 0) or 0)
+    cfg.worker_child_budget = max(0, remaining - 1)
 
 
 def _capped_leash(requested):
@@ -319,6 +336,13 @@ def _self_argv():
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(core))}"
 
 
+# Every action run() accepts. The schema enum exposes the model-facing subset; the rest
+# (set_plan, add_note, promote) stay reachable via /worker and direct calls.
+_ALL_ACTIONS = ("dispatch", "models", "status", "result", "transcript", "cancel", "pause",
+                "resume", "inject", "pause_all", "stop_all", "resume_all", "set_plan",
+                "add_note", "promote")
+
+
 def _tb_arg(args):
     """The optional taskboard scope for a team action (pause_all/stop_all/resume_all):
     args['taskboard'] stripped, or None = all workers this session (unscoped)."""
@@ -361,8 +385,7 @@ def run(args, cwd):
     if action == "promote":
         return _worker_promote(args.get("pid"), args.get("name") or args.get("text"))
     if action != "dispatch":
-        return ("error: unknown action %r (use dispatch | models | status | result | "
-                "transcript | cancel | pause | resume | inject)." % action)
+        return ("error: unknown action %r (valid: %s)." % (action, " | ".join(_ALL_ACTIONS)))
     task = (args.get("task") or "").strip()
     prompt_note = ""
     if task and args.get("prompt"):
@@ -660,6 +683,7 @@ def run(args, cwd):
                                      if seed_session_name else None))
     if "error" in launched:
         return f"error: could not launch worker: {launched['error']}"
+    _spend_child_budget(my_depth)
 
     # Remember the result-file per pid so /worker can harvest it.
     where = remote["host"] if remote else "local"
@@ -852,7 +876,7 @@ def _worker_stderr_tail(result_path, n=15):
     with stderr merged into the log), so a crash/early death leaves a visible trace in the
     failure notice instead of vanishing. "" if we have no log path or it's unreadable."""
     meta = None
-    for m in _H["workers"].values():
+    for m in list(_H["workers"].values()):
         if m.get("result") == result_path:
             meta = m
             break
@@ -1020,7 +1044,7 @@ def _finished_notice():
     rows = _worker_rows()               # {pid: bg_status row}; absent row => proc gone
     lines = []
     just_finished = []
-    for pid, meta in workers.items():
+    for pid, meta in list(workers.items()):   # copy: a wake/dispatch may add mid-scan
         if meta.get("announced"):
             continue
         res = _with_subs(_read_result(meta["result"]), meta["result"])
@@ -1047,8 +1071,10 @@ def _finished_notice():
                     _dbg_swallow()
             continue
         # No result. Only a FAILURE if the process is actually gone (a running worker
-        # just hasn't written yet - leave it). A missing bg_status row => proc gone.
-        if rows.get(pid) is not None:
+        # just hasn't written yet - leave it). Core bg_status is the authority: a missing
+        # row OR any state other than 'running' ('exit N' / 'gone') => proc is gone. (A
+        # crash leaves an 'exit N' row - treating "row present" as alive hid it forever.)
+        if _row_running(rows.get(pid)):
             continue                     # still running; wait
         meta["announced"] = True
         just_finished.append(pid)
@@ -1081,6 +1107,11 @@ def _finished_notice():
     return "[" + "\n\n".join(lines) + "]"
 
 
+def _row_running(row):
+    """True only when core bg_status says this worker is running right now."""
+    return bool(row) and row.get("state") == "running"
+
+
 def _worker_rows():
     """{pid: bg_status row} for this session's workers, keyed by pid. Empty if none."""
     return {r["pid"]: r for r in _H["bg_status"](os.getpid(), kind="worker")}
@@ -1105,7 +1136,7 @@ def _worker_status(pid=None):
             return f"no worker with pid {pid} this session."
         workers = {pid: meta}
     out = []
-    for wp, meta in workers.items():
+    for wp, meta in list(workers.items()):
         row = rows.get(wp)
         state = row["state"] if row else "gone"
         runtime = row["runtime"] if row else "?"
@@ -1407,8 +1438,11 @@ def _worker_cancel(pid):
                 f"done notice or action='result'.")
     rows = _worker_rows()
     row = rows.get(pid)
-    if row and row["state"] != "running":
-        return f"worker {pid} is not running ({row['state']}); nothing to cancel."
+    if not _row_running(row):
+        # No running bg row => the process is gone (and its pid may already be REUSED by
+        # an unrelated process) - never signal it. Its failure notice still fires.
+        return (f"worker {pid} is not running ({row['state'] if row else 'gone'}); "
+                f"nothing to cancel.")
     # Kill the worker AND every descendant it spawned. A worker-spawned grandchild is
     # setsid'd into its own process group, so a single killpg would orphan it; _bg_kill_tree
     # walks the registry's owner graph to reach every level. Fall back to the flat kill if
@@ -1429,16 +1463,31 @@ def _live_worker_pids(taskboard=None):
     workers = _H["workers"]
     rows = _worker_rows()
     out = []
-    for pid, meta in workers.items():
+    for pid, meta in list(workers.items()):
         if taskboard is not None and meta.get("taskboard", "") != taskboard:
             continue
         if _read_result(meta["result"]) is not None:
             continue
-        row = rows.get(pid)
-        if row is not None and row.get("state") != "running":
-            continue
+        if not _row_running(rows.get(pid)):
+            continue                     # missing row or not 'running' => gone
         out.append(pid)
     return out
+
+
+def _unique_session_name(name):
+    """`name`, or name-2, name-3 ... if a session by that name already exists - a pause
+    must never overwrite an earlier saved session (pids recur across runs)."""
+    sp = _H.get("_session_path")
+    if sp is None:
+        try:
+            base = Path(_H["CONFIG_DIR"]) / "sessions"
+        except Exception:
+            return name
+        sp = lambda n: base / f"{n}.json"
+    cand, n = name, 2
+    while sp(cand).exists():
+        cand, n = f"{name}-{n}", n + 1
+    return cand
 
 
 def _pause_one(pid, name=None):
@@ -1457,14 +1506,16 @@ def _pause_one(pid, name=None):
     if not meta.get("checkpoint"):
         return False, (f"worker {pid} has checkpointing off, so it can't be paused (nothing to "
                        f"save). Dispatch with worker_checkpoint on, or action='cancel' it.")
-    name = (name or "").strip() or f"worker-{pid}"
+    name = _unique_session_name((name or "").strip() or f"worker-{pid}")
+    running = _row_running(_worker_rows().get(pid))
+    kill = _H.get("_bg_kill_tree") or _H.get("_bg_kill")
+    if running and not kill:
+        return False, "error: no kill hook available (core too old)."
     saved = _worker_promote(pid, name)
     if not saved.startswith("promoted "):
         return False, f"worker {pid} NOT paused (could not save it): {saved}"
-    kill = _H.get("_bg_kill_tree") or _H.get("_bg_kill")
-    if not kill:
-        return False, "error: no kill hook available (core too old)."
-    kill(pid)
+    if running:                       # no running row => gone (pid may be reused): don't kill
+        kill(pid)
     meta["announced"] = True          # a deliberate pause is not a failure - no finish notice
     meta["paused"] = True
     meta["saved_as"] = name
@@ -1521,13 +1572,15 @@ def _worker_stop_all(taskboard=None):
     scope = f" on board '{taskboard}'" if taskboard else ""
     if not pids:
         return f"no running workers{scope} to stop."
-    stopped = []
+    stopped, skipped = [], []
     for pid in pids:
         out = _worker_cancel(pid)
-        stopped.append((pid, out))
-    return (f"stopped {len(stopped)} worker(s){scope} (killed + discarded, not resumable; "
-            f"use pause_all to keep them resumable):\n"
-            + "\n".join(f"  pid {pid}" for pid, _ in stopped))
+        (stopped if out.startswith("cancelled ") else skipped).append((pid, out))
+    lines = [f"sent SIGTERM to {len(stopped)} worker(s){scope} and their sub-workers; "
+             f"they are discarded, not resumable (pause_all keeps workers resumable)."]
+    lines += [f"  pid {pid}" for pid, _ in stopped]
+    lines += [f"  pid {pid} skipped: {out}" for pid, out in skipped]
+    return "\n".join(lines)
 
 
 def _worker_resume_all(cwd, taskboard=None):
@@ -1535,7 +1588,7 @@ def _worker_resume_all(cwd, taskboard=None):
     worker this session (optionally only taskboard=<name>), each from its parked
     checkpoint. The counterpart to pause_all - 'unfreeze the team'. Each resume is a new
     pid; skips workers that aren't paused."""
-    paused = [(pid, meta) for pid, meta in _H["workers"].items()
+    paused = [(pid, meta) for pid, meta in list(_H["workers"].items())
               if meta.get("paused")
               and (taskboard is None or meta.get("taskboard", "") == taskboard)]
     scope = f" on board '{taskboard}'" if taskboard else ""
@@ -1964,7 +2017,7 @@ def _worker_cmd(agent, cfg, arg):
     print(_H["bold"](_list_header()) + _H["dim"](
         "  /worker <pid> = full result + progress/intent · status [pid] · "
         "cancel <pid> · inject/set_plan/add_note <pid> <text> · resume <pid> <steer>"))
-    for pid, meta in workers.items():
+    for pid, meta in list(workers.items()):
         row = rows.get(pid)
         state = row["state"] if row else "gone"
         runtime = row["runtime"] if row else "?"
@@ -2028,7 +2081,7 @@ def setup(lc, cfg):
     # Capture the core hooks + helpers run()/the command need (a tool's run() gets
     # no lc). setup() is driver-only = exactly where a worker is launched, so these
     # are always present when run() fires.
-    for k in ("bg_launch", "bg_list", "bg_status", "_bg_kill", "_bg_kill_tree", "_bg_log_tail", "_extract_marked", "_extract_fenced", "CONFIG_DIR", "_run_pid_dir",
+    for k in ("_session_path", "bg_launch", "bg_list", "bg_status", "_bg_kill", "_bg_kill_tree", "_bg_log_tail", "_extract_marked", "_extract_fenced", "CONFIG_DIR", "_run_pid_dir",
               "BRIEF_MARK", "GRANT_MARK", "RESULT_MARK", "RESUME_MARK", "LEASH_LEVELS", "_norm_leash", "_redact",
               "SEED_CONTEXT_MARK", "SEED_PLAN_MARK", "SEED_NOTES_MARK",
               "active_remote", "_ssh_master_alive", "ensure_worker_master",

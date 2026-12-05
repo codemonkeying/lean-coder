@@ -50,7 +50,8 @@ def _dbg_swallow():
 
 TOOL = {
     "name": "view",
-    "description": "View a web page, file or the screen as an image.",
+    "description": ("View a web page, file or the screen as an image, plus the page's visible text. "
+                    "For text only (cheaper), use web_fetch instead."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -60,8 +61,8 @@ TOOL = {
             },
             "full_page": {"type": "boolean", "default": False,
                           "description": "Whole scrollable page (Playwright)."},
-            "width": {"type": "integer", "default": 1280, "description": "Viewport width."},
-            "height": {"type": "integer", "default": 800, "description": "Viewport height."},
+            "width": {"type": "integer", "default": 1280, "description": "Viewport width (200-3840)."},
+            "height": {"type": "integer", "default": 800, "description": "Viewport height (200-4000)."},
             "mobile": {"type": "boolean", "default": False,
                        "description": "Mobile emulation (Playwright)."},
             "device": {"type": "string", "description": "Device name, e.g. 'iPhone 14' (Playwright)."},
@@ -85,9 +86,99 @@ TOOL = {
 TIMEOUT = 30_000   # ms for playwright operations
 PROC_TIMEOUT = 30  # s for a system-browser / capture subprocess (incl. kill wait)
 KILL_WAIT = 2      # s reaping a killed browser; counted inside PROC_TIMEOUT
-MAX_TEXT = 6_000   # chars of visible text returned
-MAX_A11Y = 10_000  # chars of accessibility tree if dom=true
-MAX_AGGREGATE = 20_000  # total text cap across all breakpoints
+MAX_TEXT = 6_000   # ceiling: chars of visible text returned
+MAX_A11Y = 10_000  # ceiling: chars of accessibility tree if dom=true
+MAX_AGGREGATE = 20_000  # ceiling: total text cap across all breakpoints
+MIN_TEXT = 1_000   # floor for any text slice, even on a nearly full window
+CHARS_PER_TOKEN = 3
+CTX_FRACTION = 0.25   # share of the FREE window one view's text may use
+CTX_MAX_ENV = "LEANCODER_CTX_MAX"
+CTX_USED_ENV = "LEANCODER_CTX_USED"
+IMAGE_MAX_BYTES = 5_000_000   # providers reject bigger images: downscale or refuse
+IMAGE_MAX_DIM = 8000          # px, either side
+VP_W = (200, 3840)            # accepted viewport width range
+VP_H = (200, 4000)            # accepted viewport height range
+
+
+def _env_int(name):
+    try:
+        return int(os.environ.get(name) or 0)
+    except ValueError:
+        return 0
+
+
+def _budget(ceiling):
+    """Chars for a text slice sized from the FREE context the core publishes
+    (LEANCODER_CTX_MAX/USED, web_fetch's pattern), bounded MIN_TEXT..ceiling.
+    Unset (tests / remote executor) -> the ceiling."""
+    mx = _env_int(CTX_MAX_ENV)
+    if not mx:
+        return ceiling
+    free = max(0, mx - _env_int(CTX_USED_ENV))
+    return max(MIN_TEXT, min(int(free * CHARS_PER_TOKEN * CTX_FRACTION), ceiling))
+
+
+def _validate_dims(args):
+    """-> error string or None. width/height/breakpoints must be sane ints."""
+    for key, (lo, hi) in (("width", VP_W), ("height", VP_H)):
+        v = args.get(key)
+        if v in (None, ""):
+            continue
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            return f"error: {key} must be an integer, got {v!r}"
+        if not lo <= iv <= hi:
+            return f"error: {key} {iv} out of range ({lo}-{hi})"
+    bps = args.get("breakpoints")
+    if bps:
+        if not isinstance(bps, list) or len(bps) > 8:
+            return "error: breakpoints must be a list of up to 8 widths"
+        for b in bps:
+            try:
+                ib = int(b)
+            except (TypeError, ValueError):
+                return f"error: breakpoint {b!r} is not an integer"
+            if not VP_W[0] <= ib <= VP_W[1]:
+                return f"error: breakpoint {ib} out of range ({VP_W[0]}-{VP_W[1]})"
+    return None
+
+
+def _fit_image(path):
+    """Make an image safe to attach: <= IMAGE_MAX_BYTES and IMAGE_MAX_DIM px a side.
+    -> (path_or_None, note). Downscales with PIL into the temp dir when possible;
+    without PIL an oversized image is refused (None) with a note."""
+    try:
+        n = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return path, ""   # can't check it here (e.g. not written yet); core reports a missing file
+    size = _image_size(_sniff_image(head), head) if _sniff_image(head) else None
+    big_dims = bool(size and max(size) > IMAGE_MAX_DIM)
+    if n <= IMAGE_MAX_BYTES and not big_dims:
+        return path, ""
+    why = f"{n} bytes" + (f", {size[0]}x{size[1]}" if size else "")
+    try:
+        from PIL import Image
+    except ImportError:
+        return None, (f"image not attached: too large ({why}; limit {IMAGE_MAX_BYTES // 1_000_000} MB / "
+                      f"{IMAGE_MAX_DIM}px) and PIL isn't installed to downscale it")
+    try:
+        im = Image.open(path)
+        im.load()
+        out = _out_dir() / f"fit_{os.getpid()}_{next(_SEQ)}.jpg"
+        lim = IMAGE_MAX_DIM
+        for _ in range(6):
+            im2 = im.copy()
+            im2.thumbnail((lim, lim))
+            im2.convert("RGB").save(out, "JPEG", quality=85)
+            if out.stat().st_size <= IMAGE_MAX_BYTES:
+                return str(out), f"image downscaled from {why} to {im2.size[0]}x{im2.size[1]}"
+            lim = int(lim * 0.7)
+    except Exception as e:
+        return None, f"image not attached: too large ({why}) and downscale failed: {e}"
+    return None, f"image not attached: too large ({why}) even after downscaling"
 
 PW_ONLY = ("full_page", "mobile", "device", "dark", "breakpoints", "wait_for", "dom")
 FILE_IMAGE_MAX = 20_000_000  # bytes; larger file: images are refused
@@ -383,8 +474,8 @@ def _capture_in(context, ctx_args, url, full_page, wait_for, want_dom, out_path,
 
     page.screenshot(path=str(out_path), full_page=full_page)
 
-    text = _visible_text(page, MAX_TEXT)
-    a11y = _a11y_snapshot(page, MAX_A11Y) if want_dom else None
+    text = _visible_text(page, _budget(MAX_TEXT))
+    a11y = _a11y_snapshot(page, _budget(MAX_A11Y)) if want_dom else None
 
     return {
         "title": title, "final_url": final_url,
@@ -428,38 +519,52 @@ def _pw_driver(p):
         return None
 
 
+_PW_THREAD = {"t": None}   # last Playwright worker thread (refuse while a stuck one lives)
+
+
 def _run_playwright(url, args, order):
     """Run the Playwright render in a daemon thread bounded by PW_DEADLINE. On
-    expiry, kill the driver (tracked in _CUR_PROC while running) and return an
-    error. Raises _NoEngine when no engine in `order` launched."""
+    expiry, kill THIS call's driver (a per-call handle in `box`, so a late-starting
+    stuck thread can't clobber a newer call's _CUR_PROC) and return an error.
+    Refuses while a previous timed-out render thread is still alive. Raises
+    _NoEngine when no engine in `order` launched."""
     global _CUR_PROC
-    box = {}
+    old = _PW_THREAD["t"]
+    if old is not None and old.is_alive():
+        return ("error: a previous view render is still shutting down; try again in a "
+                "few seconds")
+    box = {"drv": None}
 
     def _work():
         try:
-            box["r"] = _run_playwright_inner(url, args, order)
+            box["r"] = _run_playwright_inner(url, args, order, box)
         except BaseException as e:   # noqa: BLE001 - handed to the caller
             box["e"] = e
 
     t = threading.Thread(target=_work, name="lc-view-playwright", daemon=True)
+    _PW_THREAD["t"] = t
     t.start()
     t.join(PW_DEADLINE)
     if t.is_alive():
-        drv = _CUR_PROC
+        box["dead"] = True
+        drv = box["drv"]
         if drv is not None:
             _kill_tree(drv)
         t.join(KILL_WAIT)
-        _CUR_PROC = None
+        if _CUR_PROC is drv:
+            _CUR_PROC = None
         return f"error: Playwright run exceeded {PW_DEADLINE}s; browser stopped"
-    _CUR_PROC = None
+    if _CUR_PROC is box["drv"]:
+        _CUR_PROC = None
     if "e" in box:
         raise box["e"]
     return box["r"]
 
 
-def _run_playwright_inner(url, args, order):
+def _run_playwright_inner(url, args, order, box=None):
     from playwright.sync_api import sync_playwright
     global _CUR_PROC
+    box = box if box is not None else {}
 
 
     wait_for = args.get("wait_for") or None
@@ -477,7 +582,12 @@ def _run_playwright_inner(url, args, order):
 
     try:
         with sync_playwright() as p:
-            _CUR_PROC = _pw_driver(p)
+            drv = _pw_driver(p)
+            box["drv"] = drv
+            if box.get("dead") and drv is not None:   # caller already gave up on us
+                _kill_tree(drv)
+                return "error: render abandoned"
+            _CUR_PROC = drv   # for core's signal cleanup; per-call copy lives in box
             # Validate context args before launching browser.
             ctx_args, err = _page_context_args(p, args)
             if err:
@@ -596,7 +706,7 @@ def _run_playwright_inner(url, args, order):
             image_path = str(cap["out_path"])
 
         # Aggregate cap: stop adding text if we've blown the budget.
-        if len(captures) > 1 and len("\n".join(all_lines)) > MAX_AGGREGATE:
+        if len(captures) > 1 and len("\n".join(all_lines)) > _budget(MAX_AGGREGATE):
             remaining = len(captures) - i - 1
             if remaining > 0:
                 all_lines.append(f"\n... ({remaining} more breakpoint(s) truncated from text; "
@@ -691,7 +801,8 @@ def _run_proc(argv, timeout=PROC_TIMEOUT, env=None):
             _dbg_swallow()
         return -1, ""
     finally:
-        _CUR_PROC = None
+        if _CUR_PROC is proc:   # don't clear a handle another call set meanwhile
+            _CUR_PROC = None
 
 
 def _need_no_sandbox():
@@ -804,7 +915,7 @@ def _html_text(html, max_chars=MAX_TEXT):
 
 def _run_basic(url, args, found):
     name, family, path = found
-    w, h = int(args.get("width") or 1280), int(args.get("height") or 800)
+    w, h = int(args.get("width") or 1280), int(args.get("height") or 800)   # validated in run()
     out = _out_dir() / f"{_slug(url)}.png"
     text = ""
     if family == "firefox":
@@ -837,7 +948,7 @@ def _run_basic(url, args, found):
             if out.is_file() and left >= 3 + KILL_WAIT:
                 rc, dom = _run_proc(base + ["--dump-dom", url], timeout=left, env=env)
                 if rc == 0 and dom:
-                    text = _html_text(dom)
+                    text = _html_text(dom, _budget(MAX_TEXT))
         finally:
             shutil.rmtree(prof, ignore_errors=True)
     if not out.is_file():
@@ -1055,7 +1166,7 @@ def _view_file(raw, args, cwd):
                     f"(limit {FILE_IMAGE_MAX // 1_000_000} MB)")
         size = _image_size(kind, head)
         dims = f" {size[0]}x{size[1]}" if size else ""
-        return {"text": f"{p}{dims} {p.stat().st_size} bytes", "image_path": str(p)}
+        return {"text": f"{p}{dims} {n} bytes", "image_path": str(p)}   # sized in run()
     ext = p.suffix.lower().lstrip(".")
     if ext in RENDER_EXTS:
         return _render(p.resolve().as_uri(), args)
@@ -1123,15 +1234,34 @@ def _view_screen():
     return f"error: screen: {reason}"
 
 
+def _finish(res):
+    """Every attached image passes _fit_image (<= ~5MB / 8000px): downscaled when
+    possible, else dropped with a note - an oversized one fails the whole request."""
+    if isinstance(res, dict) and res.get("image_path"):
+        path, note = _fit_image(res["image_path"])
+        res = dict(res)
+        if path is None:
+            res.pop("image_path", None)
+            res["text"] = (res.get("text") or "").replace("image attached", "image NOT attached", 1)
+        else:
+            res["image_path"] = path
+        if note:
+            res["text"] = (res.get("text") or "") + f"\n[{note}]"
+    return res
+
+
 def run(args, cwd):
     kind, val = parse_target(args.get("target") or args.get("url") or "")
     if kind == "screen":
-        return _view_screen()
+        return _finish(_view_screen())
+    err = _validate_dims(args)
+    if err:
+        return err
     if kind == "file":
-        return _view_file(val, args, cwd)
+        return _finish(_view_file(val, args, cwd))
     if not val:
         return "error: view needs a target (web:<url>, file:<path> or screen:)"
-    return _render(val, args)
+    return _finish(_render(val, args))
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--pw-run":

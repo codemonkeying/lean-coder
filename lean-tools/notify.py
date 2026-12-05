@@ -14,6 +14,7 @@ osascript on macOS) - VISUAL. Any sound that makes is your OS's notification
 setting, not ours. There is NO audible terminal bell by default; it's opt-in via
 `/notify bell`. Toggle the whole thing with `/notify`.
 """
+import json
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,7 @@ def _dbg_swallow():
 
 NOTIFY_AFTER = 8.0      # only ping for finished turns that actually took a while
 NOTIFY_ICON = "utilities-terminal"   # stock theme icon - present on every desktop
-NOTIFY_MS = 3000        # toast lifetime (ms)
+NOTIFY_MS = 3000        # toast lifetime (ms) - smoketest pins 3s
 _state = {"on": True, "start": 0.0, "bell": False}   # bell OFF by default (no sound)
 
 
@@ -60,8 +61,11 @@ def _ping(summary="lean-coder", body=""):
                             "-t", str(NOTIFY_MS), summary, body],
                            timeout=5, capture_output=True)
         elif shutil.which("osascript"):
+            # json.dumps gives a double-quoted, backslash-escaped string that
+            # AppleScript parses; Python repr() can emit single quotes (invalid).
             subprocess.run(["osascript", "-e",
-                            f"display notification {body!r} with title {summary!r}"],
+                            f"display notification {json.dumps(body)} "
+                            f"with title {json.dumps(summary)}"],
                            timeout=5, capture_output=True)
     except Exception:
         _dbg_swallow()

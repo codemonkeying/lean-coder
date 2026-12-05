@@ -45,7 +45,8 @@ TOOL = {
             "count": {"type": "integer", "default": 8, "description": "Max results."},
             "freshness": {"type": "string", "description": ("Time filter: pd, pw, pm, py (past day/week/month/year) or "
                                                             "'YYYY-MM-DDtoYYYY-MM-DD'.")},
-            "offset": {"type": "integer", "default": 0, "description": "Result offset, for the next page."},
+            "offset": {"type": "integer", "default": 0, "description": ("Page number 0-9 (0 = first page; "
+                                                                        "1 = next `count` results).")},
         },
         "required": ["query"],
     },
@@ -65,6 +66,13 @@ KEY_ENV = "LEANCODER_BRAVE_KEY"
 KEY_FILE = Path.home() / ".config" / "leancoder" / "brave.key"
 TIMEOUT = 20
 UA = "lean-coder/brave_search"
+
+
+def key_source():
+    """Where api_key() got the key from (for the 401/403 hint)."""
+    if os.environ.get(KEY_ENV):
+        return f"the {KEY_ENV} env var"
+    return str(KEY_FILE)
 
 
 def api_key():
@@ -94,9 +102,14 @@ def format_results(payload, count):
         title = _clean(r.get("title")).strip() or "(untitled)"
         url = (r.get("url") or "").strip()
         desc = " ".join(_clean(r.get("description")).split())
-        block = f"- {title}  {url}"
+        age = (r.get("age") or "").strip()
+        block = f"- {title}  {url}" + (f"  ({age})" if age else "")
         if desc:
             block += f"\n  {desc}"
+        for ex in (r.get("extra_snippets") or [])[:3]:
+            ex = " ".join(_clean(ex).split())
+            if ex:
+                block += f"\n  + {ex}"
         out.append(block)
     return "\n".join(out)
 
@@ -121,7 +134,7 @@ def run(args, cwd):
     offset = args.get("offset")
     if offset:
         try:
-            params["offset"] = max(0, int(offset))
+            params["offset"] = max(0, min(9, int(offset)))   # Brave: page index 0-9
         except (TypeError, ValueError):
             _dbg_swallow()
     url = BRAVE_URL + "?" + urlencode(params)
@@ -133,6 +146,7 @@ def run(args, cwd):
     })
     payload = None
     last_err = None
+    net_retried = False
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
@@ -143,8 +157,14 @@ def run(args, cwd):
                 time.sleep(1.5 * (attempt + 1))
                 last_err = e
                 continue
-            hint = f" - check {KEY_ENV}" if e.code in (401, 403, 422) else ""
+            hint = f" - check the key in {key_source()}" if e.code in (401, 403, 422) else ""
             return f"error: Brave search HTTP {e.code} {e.reason}{hint}"
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if not net_retried:   # one retry on a transient network error / timeout
+                net_retried = True
+                time.sleep(1)
+                continue
+            return f"error: Brave search failed after retry: {e}"
         except Exception as e:
             return f"error: Brave search failed: {e}"
     if payload is None:

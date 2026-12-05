@@ -127,6 +127,23 @@ def _driver_only(action):
             f"(it may only list/find, and done/fail its own task).")
 
 
+def _my_handles():
+    """Every handle a task's assignee may carry for THIS process: our pid, the session
+    we were woken from / resumed lineage (worker), and our own session name. Mirrors
+    core's _worker_board_tasks so done/fail ownership agrees with what finish posts."""
+    import os
+    cfg = _H.get("cfg")
+    me = {str(os.getpid())}
+    ws = getattr(cfg, "worker_session", "") or ""
+    if ws:
+        me.add(str(ws))
+    me |= {str(p) for p in (getattr(cfg, "worker_resumed_pids", None) or ())}
+    sn = (_H.get("_my_session_name") or (lambda: ""))()
+    if sn:
+        me.add(sn)
+    return me
+
+
 def _push(worker, text):
     """Best-effort ping to a live worker (assign/done auto-notify so it need not poll the
     board). No-op unless dispatch_worker registered its inject bridge and `worker` is a
@@ -200,7 +217,6 @@ def _notify_dead_dependents(board_name, board, dead_dep_id, dead_status):
     fix it (re-add the dep, cancel the dependent, reassign). Returns a short tail summarising
     who was pinged, "" if nobody. Never raises. Same peer lifecycle as _notify_assigner, but
     keyed on the DEPENDENT's assigner, not the finished task's."""
-    by_id = {t.get("id"): t for t in board.get("tasks", [])}
     me = (_H.get("_my_session_name") or (lambda: ""))()
     resolve = _H.get("_participant_resolve")
     pinj = _H.get("peer_inject")
@@ -476,11 +492,25 @@ def run(args, cwd):
             return "error: action='assign' needs a 'task' id and a 'worker'."
         note = (args.get("note") or "").strip()
         me = (_H.get("_my_session_name") or (lambda: ""))()
+        # Validate the assignee BEFORE saving: a non-numeric handle must be a registered
+        # participant or resolve to a real session; otherwise refuse without touching the
+        # board (it used to mark the task assigned to a name nobody could ever answer for).
+        _part0 = _H.get("_taskboard_participant")
+        if (not worker.isdigit() and not (_part0 and _part0(board, worker))
+                and _H["_participant_resolve"](worker).get("state")
+                not in ("self", "live-here", "live-elsewhere", "dormant")):
+            return (f"error: no worker pid or session named '{worker}'; {tid} not assigned. "
+                    "Use a worker pid, or a registered participant / session name.")
 
         def _do_assign(bd):
             t = _H["_tb_task"](bd, tid)
             if not t:
                 return None, f"unknown task id '{tid}'."
+            st = t.get("status")
+            if st not in ("open", "assigned"):
+                # only an open task (or an assigned one, to reassign) can be assigned;
+                # done/failed/cancelled are terminal - add a new task instead.
+                return None, f"{tid} is {st}; only an open (or assigned, to reassign) task can be assigned."
             ready, _ = _H["_taskboard_ready"](bd)
             if tid not in {r.get("id") for r in ready} and t.get("status") == "open":
                 # open but not ready = deps unmet; refuse (assigning it wastes a worker that
@@ -534,8 +564,8 @@ def run(args, cwd):
                     nok = _H.get("_session_name_ok")
                     prec = {"name": (nok(worker) if nok else worker) or worker}
             else:
-                # Non-numeric name that maps to no session at all - refuse loudly rather
-                # than pretend. The task IS marked assigned (above); say it can't be reached.
+                # Raced away between the pre-check and now (session file deleted): the
+                # task is saved as assigned, so say plainly it can't be reached.
                 return (f"assigned {tid} to '{worker}' but NOT notified: no such worker pid "
                         f"or session." + (f" Note: {prompt_note}." if prompt_note else ""))
         if prec:
@@ -595,11 +625,18 @@ def run(args, cwd):
             return "Use finish instead: it posts your report to this task."
         note = (args.get("note") or "").strip()
         result_ref = (args.get("result_ref") or "").strip() or None
+        is_drv = _is_driver()
+        mine = set() if is_drv else _my_handles()
 
         def _do_finish(bd):
             t = _H["_tb_task"](bd, tid)
             if not t:
                 return None, f"unknown task id '{tid}'."
+            if t.get("status") == "cancelled":
+                return None, f"{tid} was cancelled; not marking it {action}."
+            # Only the task's assignee (or the driver) may close it.
+            if not is_drv and str(t.get("assignee") or "") not in mine:
+                return None, f"{tid} is not assigned to you (assignee: {t.get('assignee') or 'none'})."
             if action == "done":
                 _H["_taskboard_set_status"](bd, tid, "done", note=note or None,
                                             result_ref=result_ref)

@@ -20,6 +20,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 TOOL = {
@@ -34,6 +35,10 @@ TOOL = {
 }
 
 _PY = sys.executable
+_TMPDIR = "<tmpdir>"     # placeholder: run() swaps in a fresh temp dir, removed after
+# project-level tools: run from the project root WITHOUT the file arg (they read
+# go.mod / Cargo.toml / tsconfig.json; a lone file arg ignores or breaks that)
+_ROOT_MARKERS = {"go": ("go.mod",), "cargo": ("Cargo.toml",), "tsc": ("tsconfig.json",)}
 # Order = preference: a richer one-shot checker (type-level: pyright/phpstan/psalm)
 # is tried BEFORE the plain syntax check, so if the box has it the model gets deeper
 # findings; otherwise it falls through to the always-available basics. All must be
@@ -50,7 +55,7 @@ _LINTERS = {
     ".js":   [["npx", "--no-install", "eslint"], ["node", "--check"]],
     ".jsx":  [["npx", "--no-install", "eslint"]],
     # Go / Rust
-    ".go":   [["go", "vet"]],
+    ".go":   [["go", "vet", "./..."]],
     ".rs":   [["cargo", "clippy", "-q"]],
     # PHP: phpstan / psalm (static analysis) -> php -l (syntax only)
     ".php":  [["phpstan", "analyse", "--no-progress"], ["psalm", "--no-progress"],
@@ -68,7 +73,7 @@ _LINTERS = {
     ".cc":   [["g++", "-fsyntax-only", "-Wall"]],
     ".hpp":  [["g++", "-fsyntax-only", "-Wall"]],
     # Java
-    ".java": [["javac", "-Xlint", "-d", "/tmp"]],
+    ".java": [["javac", "-Xlint", "-d", _TMPDIR]],
     # CSS
     ".css":  [["npx", "--no-install", "stylelint"]],
     ".scss": [["npx", "--no-install", "stylelint"]],
@@ -83,8 +88,8 @@ _LINTERS = {
 _DIR_LINTERS = [["pyright", "--outputjson"], ["ruff", "check"],
                 ["npx", "--no-install", "tsc", "--noEmit"],
                 ["npx", "--no-install", "eslint", "."],
-                ["phpstan", "analyse", "--no-progress"], ["psalm", "--no-progress"],
-                ["shellcheck"]]
+                ["phpstan", "analyse", "--no-progress"], ["psalm", "--no-progress"]]
+# (shellcheck is NOT here: it takes files, not a directory)
 
 
 def _module_available(mod):
@@ -110,6 +115,29 @@ def pick_linter(ext, is_dir, which=shutil.which, have_module=_module_available):
     return None
 
 
+def _root_tool(cmd):
+    if cmd[:2] == ["go", "vet"]:
+        return "go"
+    if cmd[:2] == ["cargo", "clippy"]:
+        return "cargo"
+    if "tsc" in cmd:
+        return "tsc"
+    return None
+
+
+def project_root(target, cwd, markers):
+    """Nearest ancestor of target (up to and incl. cwd) holding a marker file; else cwd."""
+    base = Path(cwd).resolve()
+    p = Path(target).resolve()
+    p = p if p.is_dir() else p.parent
+    while True:
+        if any((p / m).exists() for m in markers):
+            return p
+        if p == base or p.parent == p:
+            return base
+        p = p.parent
+
+
 def run(args, cwd):
     rel = (args.get("path") or "").strip()
     target = Path(cwd) / rel
@@ -120,11 +148,21 @@ def run(args, cwd):
     if not cmd:
         what = "directory" if is_dir else f"'{target.suffix or 'this file type'}'"
         return f"diagnostics: no linter installed for {what}"
+    run_cwd, argv, tmp = cwd, cmd + [str(target)], None
+    root_tool = _root_tool(cmd)
+    if root_tool:
+        run_cwd, argv = str(project_root(target, cwd, _ROOT_MARKERS[root_tool])), list(cmd)
+    if _TMPDIR in argv:
+        tmp = tempfile.mkdtemp(prefix="lc_diag_")
+        argv = [tmp if a == _TMPDIR else a for a in argv]
     try:
-        r = subprocess.run(cmd + [str(target)], capture_output=True, text=True,
-                           cwd=cwd, timeout=120)
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           cwd=run_cwd, timeout=120)
     except Exception as e:
         return f"diagnostics: failed to run {cmd[0]}: {e}"
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     out = (r.stdout + r.stderr).strip()
     if not out:
         return (f"{cmd[0]}: no issues in {rel}" if r.returncode == 0
