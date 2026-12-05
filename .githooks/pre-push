@@ -18,12 +18,18 @@ cd "$(git rev-parse --show-toplevel)" || exit 1
 # if every ref being pushed is a delete - no code is going anywhere.
 deleting_only=1
 pushed=""
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
+seen=""     # ^sha of what the remote already has - its history was scanned when it went up
+while read -r _local_ref local_sha _remote_ref remote_sha; do
 	case "$local_sha" in
 		*[!0]*) deleting_only=0; pushed="$pushed $local_sha" ;;
 	esac
+	case "$remote_sha" in
+		*[!0]*) git cat-file -e "$remote_sha^{commit}" 2>/dev/null && seen="$seen ^$remote_sha" ;;
+	esac
 done
 [ "$deleting_only" = 1 ] && exit 0
+# Also skip anything already on this remote under any branch ($1 = remote name).
+remote_name="${1:-}"
 
 fail=0
 
@@ -54,7 +60,13 @@ history_names() {
 	[ -f tests/.private_names ] || [ -f tests/.private_words ] || return 0
 	log=$(mktemp); pat=$(mktemp); hits=""
 	# shellcheck disable=SC2086
-	git log -p --format='%an %ae%n%cn %ce%n%B' $pushed > "$log"
+	# Only commits NEW to this remote: old history already there can't be un-pushed,
+	# and rescanning it blocked every push once one old commit had a hit.
+	if [ -n "$remote_name" ]; then
+		git log -p --format='%an %ae%n%cn %ce%n%B' $pushed $seen --not --remotes="$remote_name" > "$log"
+	else
+		git log -p --format='%an %ae%n%cn %ce%n%B' $pushed $seen > "$log"
+	fi
 	if [ -f tests/.private_names ]; then
 		grep -v '^[[:space:]]*$' tests/.private_names > "$pat"
 		hits=$(grep -niF -f "$pat" "$log" | head -10)
