@@ -35,9 +35,9 @@ TOOL = {
                      "description": "mode='def': the name to locate."},
             "match": {"type": "string",
                       "description": "outline: only names containing this (case-insensitive)."},
-            "depth": {"type": "string", "enum": ["top", "full"],
-                      "description": ("outline: 'top' = module-level only; 'full' = include nested. Default: full, "
-                                      "falling back to top if too big.")},
+            "depth": {"type": "string", "enum": ["auto", "top", "full"], "default": "auto",
+                      "description": ("outline: 'top' = module-level only; 'full' = include nested; "
+                                      "'auto' (default) = full, falling back to top if too big.")},
         },
         "required": ["path"],
     },
@@ -45,6 +45,8 @@ TOOL = {
 }
 
 _MAX = 4000     # output cap so a huge tree can't flood the model's context
+# vendored / generated trees: never walk them (huge, and not the user's code)
+_SKIP_DIRS = frozenset({".venv", "venv", "node_modules", ".git", "__pycache__", "dist", "build"})
 
 
 def _sig(node):
@@ -79,7 +81,8 @@ def _walk(tree):
 
 def _py_files(target):
     if target.is_dir():
-        return sorted(p for p in target.rglob("*.py") if "__pycache__" not in p.parts)
+        return sorted(p for p in target.rglob("*.py")
+                      if not _SKIP_DIRS.intersection(p.relative_to(target).parts))
     return [target] if target.suffix in (".py", ".pyi") else []
 
 
@@ -145,7 +148,10 @@ def run(args, cwd):
             hits += _def_one(f, _disp(f, cwd), name)
         if not hits:
             return f"symbols: no definition of '{name}' in {rel}"
-        return "\n".join(hits)
+        out = "\n".join(hits)
+        if len(out) > _MAX:
+            out = out[:_MAX] + (f"\n... (truncated; {len(hits)} hits - narrow the path)")
+        return out
     if mode != "outline":
         return f"error: unknown mode {mode!r} (use outline | def)."
 

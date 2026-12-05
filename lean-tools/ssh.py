@@ -10,7 +10,47 @@ call unless auto-approved. Enabling this also makes it available inside a /conne
 workspace (it's pushed like any tool lean-tool) - the old built-in hid itself there;
 as an opt-in lean-tool, that's now your choice.
 """
+import os
 import subprocess
+
+# Output cap sized from the FREE context the core publishes (same pattern as web_fetch).
+MAX_TEXT = 20_000
+MIN_TEXT = 2_000
+CHARS_PER_TOKEN = 3
+CTX_FRACTION = 0.25
+CTX_MAX_ENV = "LEANCODER_CTX_MAX"
+CTX_USED_ENV = "LEANCODER_CTX_USED"
+
+
+def _env_int(name):
+    try:
+        return int(os.environ.get(name) or 0)
+    except ValueError:
+        return 0
+
+
+def char_budget():
+    mx = _env_int(CTX_MAX_ENV)
+    if not mx:
+        return MAX_TEXT
+    free = max(0, mx - _env_int(CTX_USED_ENV))
+    return max(MIN_TEXT, min(int(free * CHARS_PER_TOKEN * CTX_FRACTION), MAX_TEXT))
+
+
+def _trim(out, cap):
+    """head + tail: errors and stderr land at the END, so a head-only cut hid them."""
+    if len(out) <= cap:
+        return out
+    head, tail = int(cap * 0.7), int(cap * 0.3)
+    return (out[:head] + f"\n...[{len(out) - head - tail} chars omitted (not kept); re-run "
+            f"narrower on the remote: `| grep PATTERN`, `| sed -n 'A,Bp'`, `| tail -n N`]"
+            f"...\n" + out[-tail:])
+
+
+def _s(b):
+    if b is None:
+        return ""
+    return b.decode("utf-8", "replace") if isinstance(b, bytes) else b
 
 TOOL = {
     "name": "ssh",
@@ -35,6 +75,9 @@ def run(args, cwd):
     host, cmd = args.get("host", ""), args.get("cmd", "")
     if not host or not cmd:
         return "error: ssh needs both 'host' and 'cmd'"
+    host = host.strip()
+    if host.startswith("-"):
+        return f"error: invalid host {host!r} (must not start with '-')"
     port = args.get("port")
     identity = (args.get("identity") or "").strip()
     try:
@@ -42,7 +85,7 @@ def run(args, cwd):
     except (TypeError, ValueError):
         cmd_timeout = 300
     # one-shot only: BatchMode fails fast instead of hanging on a prompt; no PTY.
-    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+    argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=accept-new"]
     if port:
         try:
@@ -53,10 +96,13 @@ def run(args, cwd):
         argv += ["-i", identity]
     argv += [host, cmd]
     try:
-        r = subprocess.run(argv, shell=False, capture_output=True,
-                           text=True, timeout=cmd_timeout)
-    except subprocess.TimeoutExpired:
-        return f"error: ssh timed out after {cmd_timeout}s"
+        r = subprocess.run(argv, shell=False, capture_output=True, stdin=subprocess.DEVNULL,
+                           text=True, errors="replace", timeout=cmd_timeout)
+    except subprocess.TimeoutExpired as e:
+        part = (_s(e.stdout) + ("\n[stderr]\n" + _s(e.stderr) if e.stderr else "")).rstrip()
+        tail = part[-min(len(part), char_budget() // 2):] if part else "(no output yet)"
+        return (f"error: ssh timed out after {cmd_timeout}s - the command may still be running "
+                f"remotely.\n[last output]\n{tail}")
     except Exception as e:
         return f"error running ssh: {e}"
     out = ""
@@ -64,10 +110,5 @@ def run(args, cwd):
         out += r.stdout
     if r.stderr:
         out += ("\n[stderr]\n" if out else "") + r.stderr
-    out = out.rstrip()
-    if len(out) > 4000:
-        # head + tail: errors and stderr land at the END, so a head-only cut hid them.
-        out = (out[:2800] + f"\n...[{len(out) - 4000} chars omitted (not kept); re-run "
-               f"narrower on the remote: `| grep PATTERN`, `| sed -n 'A,Bp'`, `| tail -n N`]"
-               f"...\n" + out[-1200:])
+    out = _trim(out.rstrip(), char_budget())
     return f"exit {r.returncode}\n{out}" if out else f"exit {r.returncode} (no output)"

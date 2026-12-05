@@ -50,20 +50,28 @@ def _clip(text, label):
 
 def run(args, cwd):
     deadline = time.monotonic() + _DEADLINE
+    timed_out = []          # git subcommands cut by the deadline - reported, not silent
 
     def _git(*gitargs):
         """Run a git query within the shared deadline; stdout or None on failure."""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            timed_out.append(gitargs[0])
             return None
         try:
             r = subprocess.run(["git", *gitargs], cwd=cwd, capture_output=True,
                                text=True, timeout=remaining)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            timed_out.append(gitargs[0])
+            return None
+        except OSError:
             return None
         return r.stdout.rstrip() if r.returncode == 0 else None
 
     inside = _git("rev-parse", "--is-inside-work-tree")
+    if timed_out:
+        return (f"git_summary: git timed out after {_DEADLINE:g}s (slow repo/filesystem?); "
+                "try run_command `git status --short`")
     if inside != "true":
         return "not a git repository (no snapshot)"
 
@@ -84,6 +92,9 @@ def run(args, cwd):
         parts.append(_clip("unstaged:\n" + unstaged, "unstaged"))
 
     out = "\n\n".join(parts) if parts else "(no git output)"
+    if timed_out:
+        out += (f"\n\n(git timed out after {_DEADLINE:g}s total - skipped: "
+                f"{', '.join(timed_out)}; run those via run_command)")
     if len(out) > _CAP:
         out = (out[:_CAP] + "\n... (summary cut at %d chars; for a section in full, run_command "
                "`git status --short` / `git diff --stat` / `git log --oneline`)" % _CAP)

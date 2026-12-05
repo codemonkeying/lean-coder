@@ -78,7 +78,8 @@ TOOL = {
                         "description": "send/read: seconds to wait for output. Raise for slow commands."},
             "raw": {"type": "boolean",
                     "description": ("start: drain mode. Omit to auto-detect; true for a REPL it missed, false to "
-                                    "force marker mode.")},
+                                    "force marker mode. send: true = type the input as-is, no end marker (e.g. "
+                                    "answering a prompt).")},
         },
         "required": ["action"],
     },
@@ -99,6 +100,50 @@ _SEQ = 0
 _READ_QUIET = 0.3      # once output has arrived, stop after this long with none more
 _READ_DEFAULT = 4.0    # default overall wait for a send/read
 _MAX_SESSIONS = 8      # guard against runaway session count
+_TIMEOUT_MAX = 300.0   # hard cap on one send/read wait
+
+# Output sized from the FREE context the core publishes (same pattern as web_fetch).
+MAX_TEXT = 20_000
+MIN_TEXT = 2_000
+CHARS_PER_TOKEN = 3
+CTX_FRACTION = 0.25
+CTX_MAX_ENV = "LEANCODER_CTX_MAX"
+CTX_USED_ENV = "LEANCODER_CTX_USED"
+
+# Output ending in one of these means the child waits for a secret: the next send is
+# the secret itself, so it must NOT get a shell marker appended (it'd become part of it).
+_SECRET_PROMPT = re.compile(r"(password|passphrase|passcode|pin)[^\n]*[:?]\s*$", re.I)
+
+
+def _env_int(name):
+    try:
+        return int(os.environ.get(name) or 0)
+    except ValueError:
+        return 0
+
+
+def char_budget():
+    mx = _env_int(CTX_MAX_ENV)
+    if not mx:
+        return MAX_TEXT
+    free = max(0, mx - _env_int(CTX_USED_ENV))
+    return max(MIN_TEXT, min(int(free * CHARS_PER_TOKEN * CTX_FRACTION), MAX_TEXT))
+
+
+def _cap(text):
+    """Keep the TAIL (latest output / prompt / errors) within the context budget."""
+    cap = char_budget()
+    if len(text) <= cap:
+        return text
+    return f"...[{len(text) - cap} earlier chars dropped (not kept)]...\n" + text[-cap:]
+
+
+def _timeout(args):
+    try:
+        t = float(args.get("timeout") or _READ_DEFAULT)
+    except (TypeError, ValueError):
+        t = _READ_DEFAULT
+    return max(0.1, min(t, _TIMEOUT_MAX))
 
 # Sentinel-marker draining (the pexpect / Ansible-shell technique). For a POSIX
 # shell/ssh session we append a command that prints a UNIQUE end-marker plus the
@@ -271,19 +316,26 @@ def _drain_until(fd, mark, timeout, echo=b""):
     return buf, None, False
 
 
-def _strip_marker(text, mark):
-    """Return just the command's own output from a marker-drained capture. The
-    cleaned stream is:  <echo of our injected line (contains mark)> / OUTPUT /
-    <mark><rc> terminator / <next shell prompt>. The output is exactly the lines
-    BETWEEN the first mark-bearing line (the echo) and the last one (the
-    terminator) - so slicing there drops both the echoed command AND the trailing
-    prompt in one move. Falls back to a plain mark-line filter if we can't find the
-    two anchors (e.g. a partial capture)."""
+def _strip_marker(text, mark, sent=""):
+    """Return just the command's own output from a marker-drained capture. The marker
+    is its OWN line after the command, so the stream holds: the echo of the sent
+    lines, OUTPUT, the echo of the marker line, the <mark><rc> terminator, the next
+    prompt (echo order depends on readline vs kernel echo). Keep everything before
+    the terminator, drop every mark-bearing line (any marker of this session, so a
+    stale one from an earlier timed-out send can't leak), then drop the leading echo
+    of each sent line (possibly prompt-prefixed)."""
     lines = text.split("\n")
     marked = [i for i, ln in enumerate(lines) if mark in ln]
-    if len(marked) >= 2:
-        return "\n".join(lines[marked[0] + 1:marked[-1]])
-    return "\n".join(ln for ln in lines if mark not in ln)
+    if marked:
+        lines = lines[:marked[-1]]
+    base = mark.split("#", 1)[0]
+    lines = [ln for ln in lines if base not in ln]
+    for want in [w.strip() for w in sent.split("\n") if w.strip()]:
+        for i, ln in enumerate(lines[:3]):
+            if ln.rstrip().endswith(want):
+                del lines[i]
+                break
+    return "\n".join(lines)
 
 def _alive(sess):
     return sess["proc"].poll() is None
@@ -306,6 +358,9 @@ def _reap(sid, sess):
 
 def _start(args, cwd):
     global _SEQ
+    for _sid, _s in list(_SESSIONS.items()):   # purge exited ones so they don't hold slots
+        if not _alive(_s):
+            _reap(_sid, _s)
     if len(_SESSIONS) >= _MAX_SESSIONS:
         return (f"error: too many live sessions ({_MAX_SESSIONS}). Close one first "
                 f"(shell_session action=close).")
@@ -356,10 +411,17 @@ def _start(args, cwd):
         mode = "shell"
     else:
         mode = _mode_for(command)
+    try:
+        first = os.path.basename(shlex.split(command)[0]) if command else os.path.basename(where)
+    except (ValueError, IndexError):
+        first = ""
     _SESSIONS[sid] = {"proc": proc, "fd": master, "cmd": where,
                       "started": time.time(), "where": where,
-                      "mode": mode, "nonce": f"{os.getpid()}_{_SEQ}"}
+                      "mode": mode, "nonce": f"{os.getpid()}_{_SEQ}",
+                      "status_var": "$status" if first == "fish" else "$?",
+                      "n": 0, "pending": None, "last": ""}
     banner = _clean(_drain(master, 1.5)) # let a prompt/banner appear
+    _SESSIONS[sid]["last"] = banner
     head = f"session {sid} started ({where}, pid {proc.pid})."
     return head + (f"\n{banner}" if banner.strip() else "")
 
@@ -384,47 +446,50 @@ def _send(args, cwd):
         return (f"session {sid} has exited (rc {sess['proc'].returncode}); closed it."
                 + (f"\n{tail}" if tail.strip() else ""))
     text = args.get("input", "")
-    try:
-        timeout = float(args.get("timeout") or _READ_DEFAULT)
-    except (TypeError, ValueError):
-        timeout = _READ_DEFAULT
+    timeout = _timeout(args)
 
-    # SHELL mode: append a marker command so completion is deterministic. `printf`
-    # runs AFTER the real command (on the same line via ';'), emitting <mark><$?>
-    # once the command - however slow or bursty - has actually finished. We drain
-    # until that marker instead of guessing with a quiet-gap timer, then strip our
-    # injected line + the marker line, leaving just the command's own output plus a
-    # real exit code. A bare keystroke (input ends without newline, e.g. sending a
-    # ctrl-char or answering a prompt) skips the marker - there's no command to
-    # terminate. RAW mode always uses the quiet-gap path (no shell to run printf).
-    # Marker only for a normal command line: shell mode, non-empty, single line, and
-    # WE own the newline (caller didn't pre-terminate or send a bare keystroke).
+    # SHELL mode: after the command, send a SEPARATE marker line that prints
+    # <mark><rc>. On its own line it runs after whatever the command was - a trailing
+    # '&', a '# comment', a multi-line heredoc - none of which survive a '; printf'
+    # suffix. We drain until the marker (deterministic completion + exit code), then
+    # strip the echo + marker lines. Skipped (quiet-gap path instead) for raw mode, a
+    # per-send raw=true, a bare keystroke, or when the last output is a password /
+    # passphrase prompt (the input IS the secret; a marker line would be swallowed
+    # into it or typed into the next prompt).
+    last = sess.get("last") or ""
+    secret = bool(_SECRET_PROMPT.search(last.rstrip("\n").rsplit("\n", 1)[-1]))
     marker_ok = (sess.get("mode") == "shell" and text.strip() != ""
-                 and "\n" not in text.rstrip("\n"))
+                 and args.get("raw") is not True and not secret)
     if marker_ok:
-        mark = _MARK_PREFIX + sess["nonce"] + "_"
+        sess["n"] = sess.get("n", 0) + 1
+        mark = f"{_MARK_PREFIX}{sess['nonce']}#{sess['n']}_"
         line = text.rstrip("\n")
-        mark = _MARK_PREFIX + sess["nonce"] + "_"
-        line = text.rstrip("\n")
-        full = f"{line}; printf '\\n{mark}%s\\n' \"$?\"\n"
+        var = sess.get("status_var", "$?")
+        full = f"{line}\nprintf '\\n{mark}%s\\n' \"{var}\"\n"
         echo = full.encode("utf-8", "replace")
         try:
             os.write(sess["fd"], echo)
         except OSError as e:
             return f"error: write to session {sid} failed: {e}"
         raw, rc, done = _drain_until(sess["fd"], mark, timeout, echo=echo)
-        out = _strip_marker(_clean(raw), mark).strip("\n")
+        cleaned = _clean(raw)
+        sess["last"] = cleaned
+        out = _strip_marker(cleaned, mark, line).strip("\n")
+        out = _cap(out)
         if not _alive(sess):
             _reap(sid, sess)
             return (out + f"\n[session {sid} exited (rc {sess['proc'].returncode})]").strip()
         if not done:
+            sess["pending"] = (mark, line)
+            sess["pend_misses"] = 0
             tail = f"[session {sid}: still running after {timeout:g}s - use read to get the rest]"
             return (out + "\n" + tail).strip() if out.strip() else tail
+        sess["pending"] = None
         if rc == 0:
             return out.strip() if out.strip() else f"[session {sid}: ok, no output]"
         return (out + f"\n[exit {rc}]").strip()
 
-    # RAW mode (or a bare keystroke): quiet-gap drain, echo-aware.
+    # RAW mode / bare keystroke / secret: quiet-gap drain, echo-aware.
     if not text.endswith("\n") and text != "":
         text += "\n"
     echo = text.encode("utf-8", "replace")
@@ -432,7 +497,9 @@ def _send(args, cwd):
         os.write(sess["fd"], echo)
     except OSError as e:
         return f"error: write to session {sid} failed: {e}"
-    out = _clean(_drain(sess["fd"], timeout, echo=echo))
+    out = _clean(_drain(sess["fd"], timeout, echo=b"" if secret else echo))
+    sess["last"] = out
+    out = _cap(out)
     if not _alive(sess):
         _reap(sid, sess)
         return (out + f"\n[session {sid} exited (rc {sess['proc'].returncode})]").strip()
@@ -444,14 +511,46 @@ def _read(args, cwd):
     if err:
         return err
     sid, sess = got
-    try:
-        timeout = float(args.get("timeout") or _READ_DEFAULT)
-    except (TypeError, ValueError):
-        timeout = _READ_DEFAULT
-    out = _clean(_drain(sess["fd"], timeout))
+    timeout = _timeout(args)
+    pend = sess.get("pending")
+    rc_note = ""
+    if pend:
+        # A previous send timed out: its marker is still coming. Drain until it,
+        # strip it, and report the exit code instead of leaking __LC_DONE_ lines.
+        mark, line = pend
+        raw, rc, done = _drain_until(sess["fd"], mark, timeout)
+        out = _clean(raw)
+        sess["last"] = out
+        out = _strip_marker(out, mark, "").strip("\n")
+        if done:
+            sess["pending"] = None
+            sess["pend_misses"] = 0
+            rc_note = f"\n[done, exit {rc}]"
+        else:
+            misses = sess.get("pend_misses", 0) + 1
+            if misses >= 2:
+                # Second read timeout: stop waiting for the marker (a late one is still
+                # filtered by the nonce-prefix strip on later reads). The command may
+                # still be running, or it is waiting on input (prompt/heredoc left open).
+                sess["pending"] = None
+                sess["pend_misses"] = 0
+                rc_note = (f"\n[session {sid}: no completion after 2 reads - stopped tracking "
+                           "it; the command may still be running or waiting for input "
+                           "(an open prompt/quote/heredoc). read again, send input, or Ctrl-C]")
+            else:
+                sess["pend_misses"] = misses
+                rc_note = f"\n[session {sid}: still running after {timeout:g}s]"
+    else:
+        out = _clean(_drain(sess["fd"], timeout))
+        sess["last"] = out
+        base = _MARK_PREFIX + sess["nonce"]
+        out = "\n".join(ln for ln in out.split("\n") if base not in ln)
+    out = _cap(out)
     if not _alive(sess):
         _reap(sid, sess)
         return (out + f"\n[session {sid} exited (rc {sess['proc'].returncode})]").strip()
+    if rc_note:
+        return (out + rc_note).strip()
     return out if out.strip() else f"[session {sid}: no new output within {timeout:g}s]"
 
 

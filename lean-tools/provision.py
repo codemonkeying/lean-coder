@@ -12,6 +12,7 @@ It is confirm-gated, reuses a live /connect session's SSH master when talking to
 that host, and never overwrites an existing remote config (it prints the snippet
 to merge instead). Driver-side only - it adds no model tool.
 """
+import json
 import os
 import shlex
 import socket
@@ -82,24 +83,31 @@ def _multiselect(title, rows, prompt=input):
                 chosen.discard(k) if k in chosen else chosen.add(k)
 
 
+def _toml_str(v):
+    """A TOML basic string: JSON's escaping (quotes, backslashes, control chars as
+    \\uXXXX / \\n etc.) is valid TOML basic-string escaping."""
+    return json.dumps(str(v), ensure_ascii=False)
+
+
 def _build_config(model, addrs, lean_tools):
     """Render a starter remote config.toml. `addrs` is [(name, url)] (name may
     equal url for an unnamed one); `lean-tools` is a list of enabled lean-tool names.
     Top-level keys come before any [table] (TOML requires it)."""
+    q = _toml_str
     named = [(n, u) for n, u in addrs if n != u]
     lines = []
     if len(addrs) == 1:
-        lines.append(f'host = "{addrs[0][0]}"')
+        lines.append(f'host = {q(addrs[0][0])}')
     elif addrs:
-        lines.append("hosts = [" + ", ".join(f'"{n}"' for n, _ in addrs) + "]")
-    lines.append(f'model = "{model}"')
+        lines.append("hosts = [" + ", ".join(q(n) for n, _ in addrs) + "]")
+    lines.append(f'model = {q(model)}')
     # Always written (even empty): the operator's pick is explicit, so a provisioned box
     # gets exactly these lean-tools, never core's fresh-install "all bundled" seed.
-    lines.append("lean_tools_enabled = [" + ", ".join(f'"{p}"' for p in lean_tools) + "]")
+    lines.append("lean_tools_enabled = [" + ", ".join(q(p) for p in lean_tools) + "]")
     if named:
         lines.append("")
         lines.append("[machines]")
-        lines += [f'"{n}" = "{u}"' for n, u in named]
+        lines += [f'{q(n)} = {q(u)}' for n, u in named]
     return "\n".join(lines) + "\n"
 
 
@@ -198,7 +206,9 @@ def setup(lc, cfg):
 
             # 5. seed config - write only if the box has none (never clobber)
             if addrs or sent:
-                cfg_text = _build_config(cfg.model, addrs, sent)
+                cfg_text = _build_config(
+                    cfg.active_model() if hasattr(cfg, "active_model") else cfg.model,
+                    addrs, sent)
                 chk = subprocess.run(rsh("cat ~/.config/leancoder/config.toml 2>/dev/null || true"),
                                      capture_output=True, text=True)
                 if chk.stdout.strip():

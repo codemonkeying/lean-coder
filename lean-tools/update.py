@@ -244,6 +244,22 @@ def _show_update_notes(dest_root, from_ver, to_ver, version_tuple, bold, green, 
             print("    " + line)
 
 
+def _restore(dest_root, backups):
+    """Roll each backed-up file back to its pre-overlay bytes (None = it didn't
+    exist, so remove it). Best-effort per file, never raises."""
+    for rel, saved in backups.items():
+        try:
+            dst = dest_root / rel
+            if saved is None:
+                dst.unlink(missing_ok=True)
+            else:
+                dst.write_bytes(saved)
+                if rel.endswith(".py"):
+                    dst.chmod(dst.stat().st_mode | 0o111)
+        except OSError:
+            _dbg_swallow()
+
+
 def _apply(cfg, dest_root, dim, green, yellow, red, ask=None):
     """Download the track tarball, validate, and OVERLAY the bundled files onto
     dest_root. `ask` gates the write (None = no prompt, for auto-update). Returns
@@ -309,7 +325,11 @@ def _apply(cfg, dest_root, dim, green, yellow, red, ask=None):
                 if rel.endswith(".py"):
                     dst.chmod(dst.stat().st_mode | 0o111)
         except OSError as e:
-            print(red(f"could not write update: {e}")); return False
+            # a partial copy leaves a mixed old/new tree - put back every file we
+            # backed up (written or not) so the install stays consistent
+            _restore(dest_root, backups)
+            print(red(f"could not write update: {e}; restored the previous files."))
+            return False
         # Import smoke-check: py_compile only proves the file PARSES; a build can
         # compile and still throw at import (a module-scope NameError, a bad
         # `from x import y`). Run the freshly-written lean_coder.py in a subprocess
@@ -319,17 +339,7 @@ def _apply(cfg, dest_root, dim, green, yellow, red, ask=None):
         # every changed file back to its pre-overlay bytes and refuse the update.
         ok_import, why = _smoke_import(dest_root)
         if not ok_import:
-            for rel, saved in backups.items():
-                try:
-                    dst = dest_root / rel
-                    if saved is None:
-                        dst.unlink(missing_ok=True)
-                    else:
-                        dst.write_bytes(saved)
-                        if rel.endswith(".py"):
-                            dst.chmod(dst.stat().st_mode | 0o111)
-                except OSError:
-                    _dbg_swallow()
+            _restore(dest_root, backups)
             print(red(f"new build failed to import ({why}); rolled back - "
                       "nothing changed. Your install is untouched."))
             return False

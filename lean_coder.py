@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2165   Lean-tools (plugin tools: discovery, manager)
-  L2568   MCP client (connection, manager, OAuth, discovery)
-  L3022   Providers (backend plugin registry)
-  L3299   Interactive pickers + menus (raw-mode UI engine)
-  L3674   Terminal styling (colors, formatting helpers)
-  L3972   Streaming + markdown render (model output)
-  L4745   Composer (pinned input line, editor, stdin)
-  L5738   Token accounting (calibrated context meter)
-  L5991   Config (dataclass, field registry, load/save)
-  L10157  Tool execution + text tool-call parsing
-  L10784  Remote workspace (executor client, /connect)
-  L13178  Context meter
-  L13273  Agent (turn loop, context mgmt, tool dispatch)
-  L21339  Slash-command handlers + dispatch table
-  L21481  REPL (interactive loop, session resume)
-  L21985  Worker agent (headless --agent-run)
-  L22930  Entry (CLI arg parsing, main)
+  L2170   Lean-tools (plugin tools: discovery, manager)
+  L2573   MCP client (connection, manager, OAuth, discovery)
+  L3027   Providers (backend plugin registry)
+  L3304   Interactive pickers + menus (raw-mode UI engine)
+  L3679   Terminal styling (colors, formatting helpers)
+  L3977   Streaming + markdown render (model output)
+  L4750   Composer (pinned input line, editor, stdin)
+  L5758   Token accounting (calibrated context meter)
+  L6011   Config (dataclass, field registry, load/save)
+  L10190  Tool execution + text tool-call parsing
+  L10817  Remote workspace (executor client, /connect)
+  L13211  Context meter
+  L13306  Agent (turn loop, context mgmt, tool dispatch)
+  L21373  Slash-command handlers + dispatch table
+  L21515  REPL (interactive loop, session resume)
+  L22019  Worker agent (headless --agent-run)
+  L22964  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.131"
+__version__ = "0.10.132"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,11 @@ __version__ = "0.10.131"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.132": [
+        "web_fetch gets past more bot walls: a Chrome-like fetch first (curl_cffi), then a browser chain (patchright Chromium, Chrome, Edge, system Chromium, Firefox, camoufox) with crash retry and a 120s overall limit. Optional installs; plain urllib still works without them.",
+        "Review fixes across lean-tools (ssh, shell_session, view, board, dispatch_worker and more).",
+        "The '[gpg] ssh key locked' notice no longer shows for git commands over an explicit https:// URL.",
+    ],
     "0.10.131": [
         "Tab completion fixed at every level: /bg kill <Tab> offers running pids, /worker cancel <Tab> offers worker pids, and a finished argument no longer re-offers the earlier choices.",
         "Command aliases (/brd, /bgd, /providers...) complete like their main command.",
@@ -5682,12 +5687,27 @@ def _unlock_handoff():
         yield
 
 
+_GIT_NET_RE = re.compile(
+    r'\bgit\b.*?\s(?:push|pull|fetch|clone|ls-remote|submodule|commit|tag|merge|rebase|am)\b')
+_SSH_TOOL_RE = re.compile(r'(?:^|[|&;(`]|\s)(?:(?:ssh|scp|sftp)(?![-\w.])|rsync\b)')
+
+
 def _may_prompt_on_tty(cmd: str) -> bool:
     """True if a LOCAL run_command may trigger a tty credential prompt (pinentry) that
     would collide with the composer. Keyed off the command invoking ssh/scp/sftp/rsync
     or git (which may talk to an ssh remote). Conservative: a false positive only costs
-    a brief composer suspend; a false negative brings back the raw-mode corruption."""
-    return bool(_SSH_CRED_RE.search(cmd or ""))
+    a brief composer suspend; a false negative brings back the raw-mode corruption.
+    Exception: when every network git segment names an explicit https:// URL (and no
+    ssh-style URL), and no ssh/scp/sftp/rsync runs, the ssh key can't be touched."""
+    cmd = cmd or ""
+    if not _SSH_CRED_RE.search(cmd):
+        return False
+    if _SSH_TOOL_RE.search(cmd):
+        return True
+    segs = [s for s in re.split(r'[|;&\n]', cmd) if _GIT_NET_RE.search(s)]
+    if segs and all("https://" in s and not re.search(r'git@|ssh://', s) for s in segs):
+        return False
+    return True
 
 def open_in_editor(path, cfg=None) -> bool:
     """Open `path` in an editor and block until it exits. Editor preference:
@@ -7431,6 +7451,19 @@ def _dtg(now=None):
     a = abs(int(off.total_seconds()))
     utc = f"UTC{sign}{a // 3600:02d}:{a % 3600 // 60:02d}"
     return (f"{t:%d%H%M}{zone}{t:%b}".upper() + f"{t:%Y} ({t:%a}, {t.tzname() or utc}, {utc})")
+
+
+def _ask_same_target(item, remote) -> bool:
+    """True when the waiting command's target is where `remote` points. Compared by host,
+    not object: after a restart the saved command holds a _HostRef, and a reconnect makes
+    a new remote object for the same box. On a match the item is rebound to `remote`."""
+    r = item.get("remote")
+    if r is None or remote is None:
+        return r is None and remote is None
+    if getattr(r, "host", None) != getattr(remote, "host", None):
+        return False
+    item["remote"] = remote
+    return True
 
 
 class _HostRef:
@@ -13059,7 +13092,7 @@ def handle_pending_command(agent, cfg, arg: str):
         agent._pending_ask = None
         print(dim("cleared."))
     elif choice in ("f", "force"):
-        if item["remote"] is not agent.remote:
+        if not _ask_same_target(item, agent.remote):
             print(yellow(f"that command was for {_ask_where(item)}; switch there first "
                          "(or clear it)."))
             return
@@ -15423,6 +15456,7 @@ class Agent:
                 f"the background tool. Raise the ceiling with /set tool_timeout <secs> if needed.")
 
     def _dispatch_inner(self, name: str, args: dict) -> str:
+        name = TOOL_RENAMES.get(name, name)   # old names (web_screenshot) reach the new tool
         if name.startswith(MCP_NS):
             return self._ingest_cap(self.mcp.call(name, args), name)
         plug = self.lean_tools.get(name)
@@ -16133,7 +16167,7 @@ class Agent:
                 return "[nothing was waiting to skip.]"
             return f"[skipped the waiting command: {offer['cmd']}]"
         if pending == "run" and offer is not None:
-            if offer["remote"] is not self.remote:
+            if not _ask_same_target(offer, self.remote):
                 self._pending_ask = offer
                 return (f"[the waiting command was for {_ask_where(offer)}, but this "
                         "session now points elsewhere; it stays waiting (/user_to_run).]")
