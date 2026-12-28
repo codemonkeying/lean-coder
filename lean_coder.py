@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2176   Lean-tools (plugin tools: discovery, manager)
-  L2579   MCP client (connection, manager, OAuth, discovery)
-  L3033   Providers (backend plugin registry)
-  L3310   Interactive pickers + menus (raw-mode UI engine)
-  L3685   Terminal styling (colors, formatting helpers)
-  L3983   Streaming + markdown render (model output)
-  L4756   Composer (pinned input line, editor, stdin)
-  L5764   Token accounting (calibrated context meter)
-  L6017   Config (dataclass, field registry, load/save)
-  L10196  Tool execution + text tool-call parsing
-  L10823  Remote workspace (executor client, /connect)
-  L13217  Context meter
-  L13312  Agent (turn loop, context mgmt, tool dispatch)
-  L21406  Slash-command handlers + dispatch table
-  L21548  REPL (interactive loop, session resume)
-  L22052  Worker agent (headless --agent-run)
-  L23001  Entry (CLI arg parsing, main)
+  L2179   Lean-tools (plugin tools: discovery, manager)
+  L2582   MCP client (connection, manager, OAuth, discovery)
+  L3036   Providers (backend plugin registry)
+  L3313   Interactive pickers + menus (raw-mode UI engine)
+  L3688   Terminal styling (colors, formatting helpers)
+  L3986   Streaming + markdown render (model output)
+  L4759   Composer (pinned input line, editor, stdin)
+  L5767   Token accounting (calibrated context meter)
+  L6020   Config (dataclass, field registry, load/save)
+  L10202  Tool execution + text tool-call parsing
+  L10829  Remote workspace (executor client, /connect)
+  L13223  Context meter
+  L13318  Agent (turn loop, context mgmt, tool dispatch)
+  L21412  Slash-command handlers + dispatch table
+  L21554  REPL (interactive loop, session resume)
+  L22058  Worker agent (headless --agent-run)
+  L23007  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.133"
+__version__ = "0.10.134"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.133"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.134": [
+        "--model for another provider no longer replaces ollama's saved default model.",
+    ],
     "0.10.133": [
         "llamacpp: use several llama-servers at once - hosts = [...] in [providers.llamacpp], or /llamacpp add|remove <url>. /model then shows each model as '<id> @ host:port'; '/model <id>' is enough when only one server has it.",
         "llamacpp: with several servers a chat only goes to the server in its model's name. If that server is down or lacks the model, the send fails instead of switching.",
@@ -6960,18 +6963,21 @@ def load_config(args) -> Config:
         # header that would break the NEXT parse. Self-heals an already-corrupted file.
         cfg.provider_settings = {n: dict(v) for n, v in file_vals["providers"].items()
                                  if isinstance(v, dict) and isinstance(n, str) and n.strip()}
+    saved_model = cfg.model
     if os.environ.get("LEANCODER_MODEL"):
         cfg.model = os.environ["LEANCODER_MODEL"]
     if args.model:
         cfg.model = args.model
     cfg.model_explicit = bool(args.model or os.environ.get("LEANCODER_MODEL"))
     # Seed the ollama provider's model from the legacy top-level `model` so a
-    # pre-migration config (or a --model/env override) carries onto the ollama
-    # provider. An existing [providers.ollama].model is kept unless explicitly
-    # overridden on the command line.
+    # pre-migration config carries onto the ollama provider. A --model/env override
+    # replaces it only when launching on ollama: another provider's model name must not
+    # become ollama's saved default.
     _oll = cfg.provider_settings.setdefault("ollama", {})
-    if cfg.model_explicit or not _oll.get("model"):
+    if cfg.model_explicit and cfg.provider == "ollama":
         _oll["model"] = cfg.model
+    elif not _oll.get("model"):
+        _oll["model"] = saved_model
 
     # per-host default models: [models] table mapping host URL -> model name
     if isinstance(file_vals.get("models"), dict):
