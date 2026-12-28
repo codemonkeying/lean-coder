@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2179   Lean-tools (plugin tools: discovery, manager)
-  L2582   MCP client (connection, manager, OAuth, discovery)
-  L3036   Providers (backend plugin registry)
-  L3313   Interactive pickers + menus (raw-mode UI engine)
-  L3688   Terminal styling (colors, formatting helpers)
-  L3986   Streaming + markdown render (model output)
-  L4759   Composer (pinned input line, editor, stdin)
-  L5767   Token accounting (calibrated context meter)
-  L6020   Config (dataclass, field registry, load/save)
-  L10202  Tool execution + text tool-call parsing
-  L10829  Remote workspace (executor client, /connect)
-  L13223  Context meter
-  L13318  Agent (turn loop, context mgmt, tool dispatch)
-  L21412  Slash-command handlers + dispatch table
-  L21554  REPL (interactive loop, session resume)
-  L22058  Worker agent (headless --agent-run)
-  L23007  Entry (CLI arg parsing, main)
+  L2183   Lean-tools (plugin tools: discovery, manager)
+  L2586   MCP client (connection, manager, OAuth, discovery)
+  L3040   Providers (backend plugin registry)
+  L3317   Interactive pickers + menus (raw-mode UI engine)
+  L3692   Terminal styling (colors, formatting helpers)
+  L3990   Streaming + markdown render (model output)
+  L4763   Composer (pinned input line, editor, stdin)
+  L5771   Token accounting (calibrated context meter)
+  L6026   Config (dataclass, field registry, load/save)
+  L10208  Tool execution + text tool-call parsing
+  L10835  Remote workspace (executor client, /connect)
+  L13229  Context meter
+  L13324  Agent (turn loop, context mgmt, tool dispatch)
+  L21418  Slash-command handlers + dispatch table
+  L21560  REPL (interactive loop, session resume)
+  L22064  Worker agent (headless --agent-run)
+  L23013  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.134"
+__version__ = "0.10.135"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,10 @@ __version__ = "0.10.134"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.135": [
+        "Token and turn counts could be reused from an older conversation of the same length. Fixed.",
+        "When one turn is too big for the context window, only as many old tool results are trimmed as needed.",
+    ],
     "0.10.134": [
         "--model for another provider no longer replaces ollama's saved default model.",
     ],
@@ -5801,50 +5805,52 @@ def est_tokens(text: str) -> int:
 # Tool-schema token cost is STATIC within a session load (the tool list only changes
 # on refresh_tools(), which builds a fresh list object). Re-json.dumps'ing the whole
 # schema list on every _raw_messages_tokens call - which runs per tool call, many times
-# a turn - is pure waste, so memoize it on the list's identity (id + len guards against
-# id reuse after a rebuild). Cheap drop-in; no API change.
-_TOOLS_TOK_CACHE = (None, 0, 0)   # (id(tools), len(tools), token_cost)
+# a turn - is pure waste, so memoize it on the list's identity + length. These caches hold
+# the LIST, not its id(): Python reuses the id of a freed list, and a new one of the same
+# length would then get the old one's count.
+_UNSET = object()
+_TOOLS_TOK_CACHE = (_UNSET, 0, 0)   # (tools, len(tools), token_cost)
 
 
 def _tools_tokens(tools) -> int:
     global _TOOLS_TOK_CACHE
-    key_id, key_len = id(tools), len(tools or [])
-    cid, clen, cost = _TOOLS_TOK_CACHE
-    if cid == key_id and clen == key_len:
+    key_len = len(tools or [])
+    cached, clen, cost = _TOOLS_TOK_CACHE
+    if cached is tools and clen == key_len:
         return cost
     cost = (len(json.dumps(tools)) + 3) // 4
-    _TOOLS_TOK_CACHE = (key_id, key_len, cost)
+    _TOOLS_TOK_CACHE = (tools, key_len, cost)
     return cost
 
 
 # User-turn count feeds the status line + /info, both HOT (status prints many times a
 # turn). Re-scanning the whole message list each time is an O(n) waste; memoize on the
 # list identity + length so it recomputes only when history actually grows/shrinks.
-_TURNS_CACHE = (None, 0, 0)   # (id(messages), len(messages), user_turn_count)
+_TURNS_CACHE = (_UNSET, 0, 0)   # (messages, len(messages), user_turn_count)
 
 
 def _user_turns(messages) -> int:
     global _TURNS_CACHE
-    key_id, key_len = id(messages), len(messages)
-    cid, clen, count = _TURNS_CACHE
-    if cid == key_id and clen == key_len:
+    key_len = len(messages)
+    cached, clen, count = _TURNS_CACHE
+    if cached is messages and clen == key_len:
         return count
     count = sum(1 for m in messages if m.get("role") == "user")
-    _TURNS_CACHE = (key_id, key_len, count)
+    _TURNS_CACHE = (messages, key_len, count)
     return count
 
 
 # The message-content scan is O(n) over the whole history plus a json.dumps per stored
 # tool_call, and runs several times a turn (ctx meter, zones, status line). Memoize on
 # the list identity + length like _tools_tokens/_user_turns. Messages are otherwise
-# append-only; the ONE in-place content mutation (_trim_tool_indices stubbing an evicted
-# tool result, same length) explicitly busts this cache alongside last_prompt_tokens.
-_MSG_TOK_CACHE = (None, 0, None, 0, 0)  # (id(msgs), len(msgs), id(tools), len(tools), cost)
+# append-only; code that edits one in place (same length: _trim_tool_indices and
+# _window_by_tokens stubbing tool results) must call _invalidate_msg_tokens().
+_MSG_TOK_CACHE = (_UNSET, 0, None, 0, 0)  # (msgs, len(msgs), tools, len(tools), cost)
 
 
 def _invalidate_msg_tokens():
     global _MSG_TOK_CACHE
-    _MSG_TOK_CACHE = (None, 0, None, 0, 0)
+    _MSG_TOK_CACHE = (_UNSET, 0, None, 0, 0)
 
 
 def _raw_messages_tokens(messages, tools) -> int:
@@ -5852,9 +5858,9 @@ def _raw_messages_tokens(messages, tools) -> int:
     per-message framing. This is the quantity we compare against the provider's real
     count to learn the calibration factor, so it must NOT itself be calibrated."""
     global _MSG_TOK_CACHE
-    mid, mlen, tid, tlen = id(messages), len(messages), id(tools), len(tools or [])
-    cmid, cmlen, ctid, ctlen, cost = _MSG_TOK_CACHE
-    if cmid == mid and cmlen == mlen and ctid == tid and ctlen == tlen:
+    mlen, tlen = len(messages), len(tools or [])
+    cmsgs, cmlen, ctools, ctlen, cost = _MSG_TOK_CACHE
+    if cmsgs is messages and cmlen == mlen and ctools is tools and ctlen == tlen:
         return cost
     total = 0
     for m in messages:
@@ -5877,7 +5883,7 @@ def _raw_messages_tokens(messages, tools) -> int:
         for tc in m.get("tool_calls", []) or []:
             total += (len(json.dumps(tc.get("function", {}))) + 3) // 4
     total += _tools_tokens(tools)
-    _MSG_TOK_CACHE = (mid, mlen, tid, tlen, total)
+    _MSG_TOK_CACHE = (messages, mlen, tools, tlen, total)
     return total
 
 
@@ -14784,8 +14790,7 @@ class Agent:
             # pre-trim prompt). Clear it so the meter shows the trimmed estimate
             # instead of a misleading unchanged figure until the next model turn.
             self.last_prompt_tokens = None
-            # This is the one in-place content mutation (stubs keep list length), so
-            # the (id,len)-keyed message-token cache would go stale - bust it here.
+            # Stubs keep the list length, so the message-token cache would go stale.
             _invalidate_msg_tokens()
         return trimmed, freed
 
@@ -14905,6 +14910,7 @@ class Agent:
                 turn[i]["content"] = (f"[trimmed {turn[i].get('tool_name', 'tool')} result - "
                                       f"{len(c.splitlines())} lines; over the window, re-call narrower]")
                 turn[i].pop("image_path", None)
+                _invalidate_msg_tokens()       # same list, same length: re-measure
             return head + turn
         if best == 0:
             return msgs                         # whole history fits -> unchanged
