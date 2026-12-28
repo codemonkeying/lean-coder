@@ -312,7 +312,7 @@ def apply_host_default_model(client, cfg, respect_explicit=True, announce=False)
     if not (respect_explicit and cfg.model_explicit):
         m = cfg.host_models.get(_norm_host(cfg.host))
         if m and m != cfg.active_model():
-            cfg.set_active_model(m)
+            cfg.set_active_model(m, picked=False)   # a host default, not a pick
             if announce:
                 print(dim(f"model -> {m} (last used on this host)"))
     ensure_model(client, cfg)

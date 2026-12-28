@@ -674,16 +674,24 @@ def _set_hosts(agent, cfg, urls, persist=True):
     more than one. Clears cached model lists so the next read asks again."""
     global _HOST, _LAST_SENT
     urls = list(dict.fromkeys(u.rstrip("/") for u in urls))
-    model, several = None, len(_hosts()) > 1 or len(urls) > 1
+    several = len(_hosts()) > 1 or len(urls) > 1
+    launch = getattr(cfg, "launch_model", {}).get("llamacpp") or {}
+
+    def renamed(name):
+        # Going to or from one server changes the names: rename the model so it still
+        # means the same one. If that is gone, the suffix makes the next send refuse.
+        if not name or not several or _orphan(name):
+            return name
+        now = _shown(*_resolve(name), urls)
+        _carry_override(cfg, name, now, replace=True)
+        return now
+    model = None
     try:
-        model = cfg.provider_settings.get("llamacpp", {}).get("model")
+        model = renamed(cfg.provider_settings.get("llamacpp", {}).get("model"))
+        if launch.get("saved"):                 # the default behind a --model session
+            launch["saved"] = renamed(launch["saved"])
     except Exception:
         _dbg_swallow()
-    if model and several and not _orphan(model):
-        # Going to or from one server changes the names: rename the picked model so it
-        # still means the same one. If that is gone, the suffix makes the next send refuse.
-        was, model = model, _shown(*_resolve(model), urls)
-        _carry_override(cfg, was, model, replace=True)
     _HOST = urls[0]
     _EXTRA[:] = urls[1:]
     _LAST_SENT = None   # new server: the swap hint must fire again

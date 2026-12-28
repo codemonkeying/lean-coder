@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2183   Lean-tools (plugin tools: discovery, manager)
-  L2586   MCP client (connection, manager, OAuth, discovery)
-  L3040   Providers (backend plugin registry)
-  L3317   Interactive pickers + menus (raw-mode UI engine)
-  L3692   Terminal styling (colors, formatting helpers)
-  L3990   Streaming + markdown render (model output)
-  L4763   Composer (pinned input line, editor, stdin)
-  L5771   Token accounting (calibrated context meter)
-  L6026   Config (dataclass, field registry, load/save)
-  L10208  Tool execution + text tool-call parsing
-  L10835  Remote workspace (executor client, /connect)
-  L13229  Context meter
-  L13324  Agent (turn loop, context mgmt, tool dispatch)
-  L21418  Slash-command handlers + dispatch table
-  L21560  REPL (interactive loop, session resume)
-  L22064  Worker agent (headless --agent-run)
-  L23013  Entry (CLI arg parsing, main)
+  L2188   Lean-tools (plugin tools: discovery, manager)
+  L2591   MCP client (connection, manager, OAuth, discovery)
+  L3045   Providers (backend plugin registry)
+  L3322   Interactive pickers + menus (raw-mode UI engine)
+  L3697   Terminal styling (colors, formatting helpers)
+  L3995   Streaming + markdown render (model output)
+  L4768   Composer (pinned input line, editor, stdin)
+  L5776   Token accounting (calibrated context meter)
+  L6031   Config (dataclass, field registry, load/save)
+  L10232  Tool execution + text tool-call parsing
+  L10859  Remote workspace (executor client, /connect)
+  L13253  Context meter
+  L13348  Agent (turn loop, context mgmt, tool dispatch)
+  L21452  Slash-command handlers + dispatch table
+  L21594  REPL (interactive loop, session resume)
+  L22098  Worker agent (headless --agent-run)
+  L23047  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.135"
+__version__ = "0.10.136"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,11 @@ __version__ = "0.10.135"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.136": [
+        "--model and LEANCODER_MODEL now apply to that session only, for every provider. Your saved default stays as it was until you pick a model or resume a session.",
+        "If the --model name isn't available, the saved model is used and a notice says so.",
+        "A worker's model is no longer saved as the default.",
+    ],
     "0.10.135": [
         "Token and turn counts could be reused from an older conversation of the same length. Fixed.",
         "When one turn is too big for the context window, only as many old tool results are trimmed as needed.",
@@ -6350,6 +6355,8 @@ class Config:
     hosts: list = field(default_factory=list)  # tiered failover list (priority order)
     host_models: dict = field(default_factory=dict)  # per-host default model (url -> model)
     model_explicit: bool = False     # model came from --model / env (skip per-host override)
+    launch_model: dict = field(default_factory=dict)  # provider -> {want, saved}: a --model/env
+                                     # model is for this session; saves write `saved` instead
     machines: dict = field(default_factory=dict)  # memorable name -> url alias map
     connect_hosts: dict = field(default_factory=dict)  # name -> ssh target for /connect
     connect_used: dict = field(default_factory=dict)   # ssh target -> last-used epoch
@@ -6444,13 +6451,23 @@ class Config:
             "autostart": pick("autostart", "autostart_after_compact", self.autostart_after_compact),
         }
 
-    def set_active_model(self, name):
+    def set_active_model(self, name, picked=True):
         """Set the active backend's model (provider_settings[provider]["model"]).
+        `picked`: a real choice, so it's saved even after a --model launch.
         For ollama, mirror to the top-level `model` alias so anything still reading
         cfg.model (and the back-compat config line) stays in sync."""
+        if picked:
+            self.launch_model.pop(self.provider, None)
         self.provider_settings.setdefault(self.provider, {})["model"] = name
         if self.provider == "ollama":
             self.model = name
+
+    def use_session_model(self, name):
+        """Run on `name` without saving it: for a worker, whose model is its dispatcher's
+        choice. Like --model, saves keep writing the model that was active before."""
+        self.launch_model.setdefault(self.provider, {"saved": self.active_model()})
+        self.model_explicit = True
+        self.set_active_model(name, picked=False)
 
     def setting(self, key, default=None):
         """A per-provider knob (thinking/effort/or anything the provider declares).
@@ -6794,7 +6811,7 @@ def _emit_scalars(cfg) -> list:
 # runtime-only ceiling; `incognito` a session trace we won't record; `think` a
 # per-session send flag; `cwd`/`model_explicit`/`auto_num_ctx` are derived at launch.
 _EPHEMERAL_KEYS = frozenset((
-    "composer", "leash", "incognito", "think", "cwd", "model_explicit", "auto_num_ctx",
+    "composer", "leash", "incognito", "think", "cwd", "model_explicit", "launch_model", "auto_num_ctx",
     "tool_allowlist",     # runtime-only per-worker tool grant; never persisted (a fresh
                           # launch must default to the full surface, like leash)
     "worker_depth", "worker_child_budget", "worker_taskboard",
@@ -6976,14 +6993,16 @@ def load_config(args) -> Config:
         cfg.model = args.model
     cfg.model_explicit = bool(args.model or os.environ.get("LEANCODER_MODEL"))
     # Seed the ollama provider's model from the legacy top-level `model` so a
-    # pre-migration config carries onto the ollama provider. A --model/env override
-    # replaces it only when launching on ollama: another provider's model name must not
-    # become ollama's saved default.
+    # pre-migration config carries onto the ollama provider.
     _oll = cfg.provider_settings.setdefault("ollama", {})
-    if cfg.model_explicit and cfg.provider == "ollama":
-        _oll["model"] = cfg.model
-    elif not _oll.get("model"):
+    if not _oll.get("model"):
         _oll["model"] = saved_model
+    # --model/env is for the launch provider and this session: every save keeps writing
+    # that provider's own saved model until another is picked.
+    if cfg.model_explicit:
+        _st = cfg.provider_settings.setdefault(cfg.provider, {})
+        cfg.launch_model[cfg.provider] = {"want": cfg.model, "saved": _st.get("model")}
+        _st["model"] = cfg.model
 
     # per-host default models: [models] table mapping host URL -> model name
     if isinstance(file_vals.get("models"), dict):
@@ -7198,7 +7217,8 @@ def save_config(cfg: Config, quiet: bool = False):
     # Top-level `model` stays as a back-compat alias of the ollama provider's model
     # (so an older lean-coder, or anything still reading cfg.model, keeps working).
     # The canonical store is [providers.ollama].model, written below.
-    ollama_model = cfg.provider_settings.get("ollama", {}).get("model") or cfg.model
+    ollama_model = (cfg.launch_model.get("ollama", {}).get("saved")
+                    or cfg.provider_settings.get("ollama", {}).get("model") or cfg.model)
     lines = [
         host_line,
         f'model = "{ollama_model}"',
@@ -7284,6 +7304,10 @@ def save_config(cfg: Config, quiet: bool = False):
         if not (isinstance(name, str) and name.strip()):
             continue
         saved = {k: v for k, v in settings.items() if k != "num_ctx"}
+        if name in cfg.launch_model:            # --model is session-only
+            saved.pop("model", None)
+            if cfg.launch_model[name]["saved"]:
+                saved["model"] = cfg.launch_model[name]["saved"]
         if not saved:
             continue
         lines.append("")
@@ -13948,9 +13972,18 @@ class Agent:
         st = self.cfg.provider_settings.setdefault(name, {})
         models = list(spec["list_models"]() or [])
         model = st.get("model")
+        launch = self.cfg.launch_model.get(name)
+        # First activation after --model that can see a model list; until then keep `want`.
+        want = launch.pop("want", None) if launch and models else None
+        if want:
+            row = None if want.isdigit() else _resolve_model_arg(
+                want, [{"provider": name, "model": m} for m in models])
+            model = row["model"] if row else (_kept_model(name, want) or launch["saved"])
         if model not in models:
             model = _kept_model(name, model) or (models[0] if models else (model or ""))
-        self.cfg.set_active_model(model)          # writes st["model"] (+ ollama alias)
+        if want and not row and model != _kept_model(name, want):
+            print(yellow(f"--model '{want}' isn't available on {name} - using '{model}'"))
+        self.cfg.set_active_model(model, picked=False)    # writes st["model"] (+ ollama alias)
         # The provider's context_window() is the single source of the window: ollama
         # detects+caps in there, a hosted backend returns its (possibly capped)
         # cached window. No detect_and_cap dance, no native/provider split.
@@ -15871,7 +15904,7 @@ class Agent:
                         f"/provider to switch.")
                 print(yellow(f"\n{GLYPH['warn']} model '{current}' unavailable (404); "
                              f"falling back to '{nxt}'  (/model to pick another)"))
-                self._apply_model(nxt)
+                self._apply_model(nxt, picked=False)
 
     def _next_available_model(self, tried):
         """First model the active backend offers that we haven't already tried."""
@@ -15881,11 +15914,11 @@ class Agent:
             models = []
         return next((m for m in models if m and m not in tried), None)
 
-    def _apply_model(self, name):
+    def _apply_model(self, name, picked=True):
         """Switch the active backend's model at runtime; the client reads
         cfg.active_model() on the next send."""
         spec = self.active_provider()
-        self.cfg.set_active_model(name)
+        self.cfg.set_active_model(name, picked)
         if spec and spec.get("context_window"):
             try:
                 self.cfg.set_setting("num_ctx", int(spec["context_window"](name)))
@@ -18844,6 +18877,7 @@ def _restore_backend_for(agent, cfg, meta):
             if not spec["available"]():
                 return f"note: saved on provider '{want}' (not available) - login or /model."
             if model:
+                cfg.launch_model.pop(want, None)
                 cfg.provider_settings.setdefault(want, {})["model"] = model
                 if want == "ollama":
                     cfg.model = model
@@ -18865,7 +18899,7 @@ def _restore_backend_for(agent, cfg, meta):
         model = kept or model
         if avail and not kept and not model_available(model, avail):
             alt = avail[0]
-            cfg.set_active_model(alt)
+            cfg.set_active_model(alt, picked=False)
             autosave_config(cfg)
             return f"note: saved model '{model}' not available now - using '{alt}' (/model to pick)."
         cfg.set_active_model(model)
@@ -22340,7 +22374,7 @@ def _run_agent_brief(args) -> int:
                 else _kept_model(cfg.provider, want_model)
             want_model = kept or want_model
             if kept or want_model in avail:
-                cfg.set_active_model(want_model)
+                cfg.use_session_model(want_model)
                 agent.use_client(spec["make_client"](cfg))
                 agent.messages[0] = {"role": "system", "content": agent._system()}
             else:
@@ -23018,7 +23052,7 @@ def main():
         prog="lean-coder",
         description="Terminal coding agent with native tool calling. Backends: the bundled providers or your own (see /provider).")
     ap.add_argument("--host", help="ollama base URL (env OLLAMA_HOST); used by the ollama provider")
-    ap.add_argument("--model", help="model name (env LEANCODER_MODEL)")
+    ap.add_argument("--model", help="model for this session only (env LEANCODER_MODEL)")
     ap.add_argument("--provider", help="active backend provider (must be enabled)")
     ap.add_argument("--num-ctx", type=int, dest="num_ctx",
                     help="context window in tokens (default: detected from the backend; 32768 if detection fails)")

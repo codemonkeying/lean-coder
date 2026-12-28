@@ -206,8 +206,11 @@ def setup(lc, cfg):
 
             # 5. seed config - write only if the box has none (never clobber)
             if addrs or sent:
+                # The saved default, not a --model that's only for this session.
+                launch = getattr(cfg, "launch_model", {}).get(cfg.provider) or {}
                 cfg_text = _build_config(
-                    cfg.active_model() if hasattr(cfg, "active_model") else cfg.model,
+                    launch.get("saved")
+                    or (cfg.active_model() if hasattr(cfg, "active_model") else cfg.model),
                     addrs, sent)
                 chk = subprocess.run(rsh("cat ~/.config/leancoder/config.toml 2>/dev/null || true"),
                                      capture_output=True, text=True)
