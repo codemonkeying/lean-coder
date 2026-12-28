@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2170   Lean-tools (plugin tools: discovery, manager)
-  L2573   MCP client (connection, manager, OAuth, discovery)
-  L3027   Providers (backend plugin registry)
-  L3304   Interactive pickers + menus (raw-mode UI engine)
-  L3679   Terminal styling (colors, formatting helpers)
-  L3977   Streaming + markdown render (model output)
-  L4750   Composer (pinned input line, editor, stdin)
-  L5758   Token accounting (calibrated context meter)
-  L6011   Config (dataclass, field registry, load/save)
-  L10190  Tool execution + text tool-call parsing
-  L10817  Remote workspace (executor client, /connect)
-  L13211  Context meter
-  L13306  Agent (turn loop, context mgmt, tool dispatch)
-  L21373  Slash-command handlers + dispatch table
-  L21515  REPL (interactive loop, session resume)
-  L22019  Worker agent (headless --agent-run)
-  L22964  Entry (CLI arg parsing, main)
+  L2176   Lean-tools (plugin tools: discovery, manager)
+  L2579   MCP client (connection, manager, OAuth, discovery)
+  L3033   Providers (backend plugin registry)
+  L3310   Interactive pickers + menus (raw-mode UI engine)
+  L3685   Terminal styling (colors, formatting helpers)
+  L3983   Streaming + markdown render (model output)
+  L4756   Composer (pinned input line, editor, stdin)
+  L5764   Token accounting (calibrated context meter)
+  L6017   Config (dataclass, field registry, load/save)
+  L10196  Tool execution + text tool-call parsing
+  L10823  Remote workspace (executor client, /connect)
+  L13217  Context meter
+  L13312  Agent (turn loop, context mgmt, tool dispatch)
+  L21406  Slash-command handlers + dispatch table
+  L21548  REPL (interactive loop, session resume)
+  L22052  Worker agent (headless --agent-run)
+  L23001  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.132"
+__version__ = "0.10.133"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,12 @@ __version__ = "0.10.132"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.133": [
+        "llamacpp: use several llama-servers at once - hosts = [...] in [providers.llamacpp], or /llamacpp add|remove <url>. /model then shows each model as '<id> @ host:port'; '/model <id>' is enough when only one server has it.",
+        "llamacpp: with several servers a chat only goes to the server in its model's name. If that server is down or lacks the model, the send fails instead of switching.",
+        "llamacpp: a model swap or long prompt that takes over 10s to start replying no longer fails with 'timed out'.",
+        "Restart any window that was open before /llamacpp add, or its next config save drops the new server.",
+    ],
     "0.10.132": [
         "web_fetch gets past more bot walls: a Chrome-like fetch first (curl_cffi), then a browser chain (patchright Chromium, Chrome, Edge, system Chromium, Firefox, camoufox) with crash retry and a 120s overall limit. Optional installs; plain urllib still works without them.",
         "Review fixes across lean-tools (ssh, shell_session, view, board, dispatch_worker and more).",
@@ -13931,7 +13937,7 @@ class Agent:
         models = list(spec["list_models"]() or [])
         model = st.get("model")
         if model not in models:
-            model = models[0] if models else (model or "")
+            model = _kept_model(name, model) or (models[0] if models else (model or ""))
         self.cfg.set_active_model(model)          # writes st["model"] (+ ollama alias)
         # The provider's context_window() is the single source of the window: ollama
         # detects+caps in there, a hosted backend returns its (possibly capped)
@@ -15842,6 +15848,8 @@ class Agent:
                 if not (getattr(e, "code", None) == 404 or "404" in str(e)):
                     raise
                 current = self.cfg.active_model()
+                if _kept_model(getattr(self.cfg, "provider", ""), current):
+                    raise
                 tried.add(current)
                 nxt = self._next_available_model(tried)
                 if not nxt:
@@ -17143,6 +17151,9 @@ def register_provider(spec):
         #                                       + per-host default model). Absent -> nothing.
         "warm_models": spec.get("warm_models"),
         "model_status": spec.get("model_status"),
+        # keep_model(model) -> str: its current name = don't replace an unlisted/404
+        # model with another (llamacpp with several servers: that may be another box).
+        "keep_model": spec.get("keep_model"),
         "tool_support": spec.get("tool_support") or (lambda m: True),
         "endpoints": spec.get("endpoints"),
         "location": spec.get("location"),
@@ -18838,13 +18849,17 @@ def _restore_backend_for(agent, cfg, meta):
             avail = list(get_provider(want)["list_models"]() or [])
         except Exception:
             avail = []
-        if avail and not model_available(model, avail):
+        kept = "" if model_available(model, avail) else _kept_model(want, model)
+        model = kept or model
+        if avail and not kept and not model_available(model, avail):
             alt = avail[0]
             cfg.set_active_model(alt)
             autosave_config(cfg)
             return f"note: saved model '{model}' not available now - using '{alt}' (/model to pick)."
         cfg.set_active_model(model)
         autosave_config(cfg)
+        if kept and kept not in avail:
+            return f"note: model '{model}' isn't available right now - kept; /model to pick another."
         return f"model -> {model}."
     return ""
 
@@ -19513,6 +19528,18 @@ def _safe_caps(spec, cfg) -> dict:
         return {}
 
 
+def _kept_model(provider, model):
+    """The name to stay on when `model` isn't listed, from a provider's opt-in
+    keep_model(model) hook, or "" = core may pick a replacement. The hook returns the
+    model's current name (a server list change can rename it), listed or not: if it can't
+    be reached, the send fails with the provider's own error."""
+    hook = (get_provider(provider) or {}).get("keep_model") if provider and model else None
+    try:
+        return (hook(model) if hook else "") or ""
+    except Exception:
+        return ""
+
+
 def _warm_models(spec) -> list:
     """A provider's loaded/instant models (its opt-in warm_models() hook), absent-
     safe. [] when the provider doesn't implement it (e.g. a hosted API) or it
@@ -19873,7 +19900,13 @@ def _resolve_model_arg(arg, sel_rows):
     if exact:
         return _pick(exact)
     # tag-aware (bare name vs :latest), same preference
-    return _pick([r for r in sel_rows if model_available(arg, [r["model"]])])
+    tagged = _pick([r for r in sel_rows if model_available(arg, [r["model"]])])
+    if tagged or not arg:
+        return tagged
+    # llamacpp with several servers lists '<id> @ host:port': the id alone will do when
+    # only one row has it. On two servers it's ambiguous, so no match.
+    on_host = [r for r in sel_rows if r["model"].rpartition(" @ ")[0] == arg]
+    return on_host[0] if len(on_host) == 1 else None
 
 
 def _select_model_row(agent, cfg, row):
@@ -22290,7 +22323,11 @@ def _run_agent_brief(args) -> int:
         try:
             spec = agent.active_provider()
             avail = list(spec["list_models"]() or []) if spec else []
-            if want_model in avail:
+            # A name meant for a provider we couldn't switch to isn't this one's to keep.
+            kept = "" if want_model in avail or want_provider not in (None, "", cfg.provider) \
+                else _kept_model(cfg.provider, want_model)
+            want_model = kept or want_model
+            if kept or want_model in avail:
                 cfg.set_active_model(want_model)
                 agent.use_client(spec["make_client"](cfg))
                 agent.messages[0] = {"role": "system", "content": agent._system()}

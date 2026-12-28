@@ -16,6 +16,9 @@ provider differs from a lean-tool.
   per IP); `ovh` needs none either (OVHcloud, EU-hosted, 2 requests/minute per model per
   IP).
 - `llamacpp.py`, `mlx.py` - local servers (llama.cpp, Apple MLX).
+  `llamacpp` can use several servers at once: `hosts = ["http://a:8091", "http://b:8091"]` in
+  `[providers.llamacpp]`, or `/llamacpp add <url>`. `/model` lists all their models,
+  as `<id> @ host:port`. Per-model settings such as compaction overrides go by that full name. `LLAMACPP_API_KEY` is sent to the first server only.
 
 ## Writing one
 
