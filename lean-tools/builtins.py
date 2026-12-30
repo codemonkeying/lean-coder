@@ -54,8 +54,73 @@ _INVISIBLE_CHARS = (
     "\u2066\u2067\u2068\u2069"         # bidi isolates
 )
 _INVISIBLE_CHARS += "".join(chr(c) for c in range(0xFE00, 0xFE10))   # variation selectors
-_INVISIBLE_CHARS += "".join(chr(c) for c in range(0xE0000, 0xE0080)) # unicode tag chars (tag smuggling)
+_INVISIBLE_CHARS += "".join(chr(c) for c in range(0xE0000, 0xE1000)) # tag chars, more selectors, unassigned invisibles
+_INVISIBLE_CHARS += "\u034f\u115f\u1160\u3164\uffa0"   # combining grapheme joiner, hangul fillers
+_INVISIBLE_CHARS += "\u2065\u206a\u206b\u206c\u206d\u206e\u206f\ufff9\ufffa\ufffb"   # deprecated format controls, annotation marks
 _INVISIBLE_RE = re.compile("[" + re.escape(_INVISIBLE_CHARS) + "]")
+# Outside files (messages, commands) some of these are ordinary spelling, so _KEEP_RE
+# matches the legitimate uses first and _strip_hidden leaves those alone.
+_EMOJI = "\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299\U0001f000-\U0001faff"
+_JOINING = "\u0600-\u08ff\u0900-\u0dff"             # Arabic-script and Indic letters
+_KEEP_RE = re.compile(
+    "\U0001f3f4(?:%s)\U000e007f" % "|".join(           # England, Scotland, Wales flags
+        "".join(chr(0xE0000 + ord(c)) for c in f) for f in ("gbeng", "gbsct", "gbwls"))
+    + "|(?<=[" + _EMOJI + "\ufe0f])\u200d(?=[" + _EMOJI + "])"    # joined emoji
+    + "|(?<=[" + _EMOJI + "])\ufe0f|(?<=[0-9#*])\ufe0f(?=\u20e3)"  # emoji style, keycaps
+    + "|(?<=[" + _JOINING + "])[\u200c\u200d]"                    # Persian/Indic joiners
+    + "|(?<=[\u0590-\u08ff])[\u200e\u200f]"                      # direction mark after Hebrew/Arabic
+    + "|(?<=[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\ufe00-\ufe02\U000e0100-\U000e01ef]")  # CJK variants
+_KEEP_OR_HIDDEN_RE = re.compile("(?P<keep>" + _KEEP_RE.pattern + ")|" + _INVISIBLE_RE.pattern)
+
+
+def _strip_hidden(text):
+    """(clean_text, removed chars) for text that isn't going into a file."""
+    removed = []
+
+    def one(m):
+        if m.group("keep"):
+            return m.group()
+        removed.append(m.group())
+        return ""
+    return _KEEP_OR_HIDDEN_RE.sub(one, text), removed
+
+# Visible chars that pass for plain ASCII. Often legitimate, so only ever reported.
+_LOOKALIKE_RE = re.compile(
+    "[\u2018\u2019\u02b9\u02bb\u02bc\u2032\uff07]"            # apostrophes
+    "|[\u00a0\u2000-\u200a\u202f\u205f\u3000]"                 # odd spaces
+    "|(?:(?<=[A-Za-z])%s|%s(?=[A-Za-z]))" % ((                  # Cyrillic/Greek letter inside a Latin word
+        "[\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425"
+        "\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0455\u0456\u0458"
+        "\u0391\u0392\u0395\u0396\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5\u03a7\u03bf]",) * 2))
+
+
+def _map_strings(value, fn):
+    """Copy of a JSON-like value with fn applied to every string value (not dict keys)."""
+    if isinstance(value, str):
+        return fn(value)
+    if isinstance(value, dict):
+        return {k: _map_strings(v, fn) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_map_strings(v, fn) for v in value]
+    return value
+
+
+def _scrub_args(args, cfg=None):
+    """Clean a tool call's arguments: returns (args, hidden, lookalikes). hidden is a list
+    of 'U+XXXX', one per character removed; lookalikes is a sorted list of those left in.
+    Same opt-out as _scrub_invisible."""
+    if cfg is not None and getattr(cfg, "scrub_invisible", True) is False:
+        return args, [], []
+    hidden, seen = [], set()
+
+    def one(s):
+        if s.isascii():
+            return s
+        s, gone = _strip_hidden(s)
+        hidden.extend("U+%04X" % ord(c) for c in gone)
+        seen.update("U+%04X" % ord(c) for c in _LOOKALIKE_RE.findall(s))
+        return s
+    return _map_strings(args, one), hidden, sorted(seen)
 
 
 def _scrub_invisible(text, cfg=None):
@@ -394,8 +459,13 @@ class Tools:
         p = resolve_in_project(self.cfg, path)
         if not p.is_file():
             return f"error: no such file: {path} (use write_file for new files)"
-        diff, _scrubbed = _scrub_invisible(diff, self.cfg)
+        # Match the SEARCH text as given (the file may really contain such a character)
+        # and strip only what gets written; a cleaned SEARCH is the fallback.
+        clean, _ = _scrub_invisible(diff, self.cfg)
         blocks, perr = _parse_search_replace(diff)
+        if perr and clean != diff:
+            blocks, perr = _parse_search_replace(clean)
+        _scrubbed = 0
         if perr:
             # Actionable failure: the block didn't PARSE (delimiter recognition),
             # so re-submitting the same thing loops. Echo back what the tool actually
@@ -414,7 +484,12 @@ class Tools:
         new = original
         applied = 0
         for idx, (search, replace) in enumerate(blocks, 1):
+            replace, _n = _scrub_invisible(replace, self.cfg)
+            _scrubbed += _n
             cnt = new.count(search)
+            if not cnt:
+                search, _ = _scrub_invisible(search, self.cfg)
+                cnt = new.count(search)
             if cnt == 1:
                 new = new.replace(search, replace, 1)
                 applied += 1

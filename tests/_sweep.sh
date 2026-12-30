@@ -7,6 +7,13 @@
 #     MAC addresses
 # Exits 0 when clean, 1 when anything is found. Add patterns here, not in your head.
 set -u
+# The \x{...} patterns need a UTF-8 locale; without one grep errors out and finds nothing.
+for _l in "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" C.UTF-8 en_US.UTF-8; do
+  export LC_ALL="$_l"
+  printf 'a\xe2\x80\x8bb\n' | grep -qP '\x{200b}' 2>/dev/null && break
+  _l=""
+done
+[ -n "$_l" ] || { echo "FAIL: no UTF-8 locale, the unicode checks can't run"; exit 1; }
 cd "$(dirname "$0")/.." || exit 2   # repo root (this script lives in tests/)
 
 # Lines marked "sweep-ok" are excluded from all checks - for a line that
@@ -55,7 +62,7 @@ report "unicode arrows (use ASCII -> )" \
 # smuggled into tracked source. Keep this set in sync with _scrub_invisible() in
 # lean-tools/builtins.py (which strips the same class from model-written files).
 report "invisible / zero-width / control unicode (watermark/smuggle vector)" \
-  "$(grep -rnP "[\x{200b}-\x{200f}\x{2060}-\x{2064}\x{feff}\x{00ad}\x{061c}\x{180e}\x{202a}-\x{202e}\x{2066}-\x{2069}\x{fe00}-\x{fe0f}\x{E0000}-\x{E007f}]" "${FILES[@]}" | nosweep)"
+  "$(grep -rnP "[\x{200b}-\x{200f}\x{2060}-\x{2065}\x{206a}-\x{206f}\x{fff9}-\x{fffb}\x{feff}\x{00ad}\x{061c}\x{180e}\x{202a}-\x{202e}\x{2066}-\x{2069}\x{fe00}-\x{fe0f}\x{E0000}-\x{E0fff}\x{034f}\x{115f}\x{1160}\x{3164}\x{ffa0}]" "${FILES[@]}" | nosweep)"
 
 # --- likely secrets / PII --------------------------------------------------
 # Any dotted-quad that is NOT localhost, 0.0.0.0, or an RFC 5737 doc range

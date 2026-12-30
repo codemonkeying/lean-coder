@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2188   Lean-tools (plugin tools: discovery, manager)
-  L2591   MCP client (connection, manager, OAuth, discovery)
-  L3045   Providers (backend plugin registry)
-  L3322   Interactive pickers + menus (raw-mode UI engine)
-  L3697   Terminal styling (colors, formatting helpers)
-  L3995   Streaming + markdown render (model output)
-  L4768   Composer (pinned input line, editor, stdin)
-  L5776   Token accounting (calibrated context meter)
-  L6031   Config (dataclass, field registry, load/save)
-  L10232  Tool execution + text tool-call parsing
-  L10859  Remote workspace (executor client, /connect)
-  L13253  Context meter
-  L13348  Agent (turn loop, context mgmt, tool dispatch)
-  L21452  Slash-command handlers + dispatch table
-  L21594  REPL (interactive loop, session resume)
-  L22098  Worker agent (headless --agent-run)
-  L23047  Entry (CLI arg parsing, main)
+  L2194   Lean-tools (plugin tools: discovery, manager)
+  L2597   MCP client (connection, manager, OAuth, discovery)
+  L3051   Providers (backend plugin registry)
+  L3328   Interactive pickers + menus (raw-mode UI engine)
+  L3703   Terminal styling (colors, formatting helpers)
+  L4001   Streaming + markdown render (model output)
+  L4774   Composer (pinned input line, editor, stdin)
+  L5782   Token accounting (calibrated context meter)
+  L6037   Config (dataclass, field registry, load/save)
+  L10238  Tool execution + text tool-call parsing
+  L10865  Remote workspace (executor client, /connect)
+  L13259  Context meter
+  L13354  Agent (turn loop, context mgmt, tool dispatch)
+  L21494  Slash-command handlers + dispatch table
+  L21636  REPL (interactive loop, session resume)
+  L22140  Worker agent (headless --agent-run)
+  L23089  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.136"
+__version__ = "0.10.137"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,12 @@ __version__ = "0.10.136"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.137": [
+        "Hidden characters are now stripped from messages and MCP calls the model writes, not just files. More kinds are caught.",
+        "A shell command containing hidden characters is refused and the model is told which ones, so it can't quietly hit a different file.",
+        "Lookalike characters (odd apostrophes and spaces, Cyrillic or Greek letters inside English words) get a warning and are left as they are.",
+        "apply_diff can now edit lines that really contain a hidden character. /set scrub_invisible off turns all the checks off.",
+    ],
     "0.10.136": [
         "--model and LEANCODER_MODEL now apply to that session only, for every provider. Your saved default stays as it was until you pick a model or resume a session.",
         "If the --model name isn't available, the saved model is used and a notice says so.",
@@ -6263,10 +6269,10 @@ class Config:
                                      # request becomes the waiting command (0 = wait forever)
     composer: bool = True            # pinned bottom input line (type while it works)
     scrub_invisible: bool = True     # strip invisible/zero-width/format-control unicode
-                                     # from model-supplied text before it's written to
-                                     # disk (write_file/apply_diff/replace_lines) - defeats
-                                     # character-based fingerprint/watermark smuggling and
-                                     # copy-paste cruft. Off = write bytes through untouched.
+                                     # from what the model writes to files, messages and
+                                     # MCP tools, refuse shell commands containing it, and
+                                     # flag lookalike chars - defeats character-based
+                                     # fingerprint/watermark smuggling. Off = no checks.
     statusline: bool = True          # status rows above each prompt (perms, context
                                      # mgmt, session, model/provider) - so the live
                                      # state is always visible. Auto-off on a non-TTY.
@@ -16237,6 +16243,30 @@ class Agent:
                                         remote=self.remote, requested=True)
         return self._ask_result(cmd, reason, result)
 
+    def _scrub_call(self, name, args):
+        """Check what a tool that acts is about to be given for hidden characters.
+        Messages, MCP and other tools get them stripped. A shell command is refused
+        instead: silently changing it could point it at a different file. File tools
+        clean their own text, so there it only covers the path. Read-only and
+        agent-internal tools are left alone. Returns (args, note, refusal)."""
+        plug = self.lean_tools.get(name)
+        if name in SAFE_TOOLS or name in _META_TOOLS or name == "finish" or (plug and plug["safe"]):
+            return args, "", ""
+        clean, hidden, odd = _BUILTINS._scrub_args(args, self.cfg)
+        which = ", ".join(sorted(set(hidden))[:6])
+        look = "lookalike char(s) left in: " + ", ".join(odd[:6]) if odd else ""
+        if name in ("write_file", "apply_diff", "replace_lines"):
+            in_path = _BUILTINS._scrub_args(args.get("path"), self.cfg)[1] if isinstance(args, dict) else []
+            bits = [f"invisible char(s) in the path, left in: {', '.join(sorted(set(in_path)))}"] if in_path else []
+            return args, "; ".join(bits + ([look] if look else [])), ""
+        if hidden and name in _SHELL_TOOLS:
+            return args, f"not run: {len(hidden)} invisible char(s) in the command ({which})", (
+                f"error: not run. The command contains {len(hidden)} invisible character(s): {which}. "
+                "Resend it without them. If one is really meant (say, in a file name), write it "
+                "as an escape such as $'\\u200b', or match the file with a glob.")
+        bits = [f"stripped {len(hidden)} invisible char(s): {which}"] if hidden else []
+        return clean, "; ".join(bits + ([look] if look else [])), ""
+
     def _run_one_call(self, call):
         """Execute a single tool call: parse args, record + print the call, run it
         (with the tool spinner, or the interactive handoff for ask_user_to_run),
@@ -16249,10 +16279,15 @@ class Agent:
                 args = json.loads(args)
             except json.JSONDecodeError:
                 args = {}
+        args, _scrub_note, _refused = self._scrub_call(name, args)
         cid = self.record_tool_call(name, args)
         print(_tool_call_line(name, args, cid))
+        if _scrub_note:
+            print(yellow(f"  {GLYPH['warn']} {_scrub_note}"))
         self._maybe_auto_expand(name, cid)
-        if name == "ask_user_to_run":
+        if _refused:
+            result = _refused
+        elif name == "ask_user_to_run":
             result = self._ask_user_to_run(args)
         elif (self.remote is None and _tool_may_hit_pinentry(name, args)
                 and _gpg_ssh_locked()):
@@ -16302,6 +16337,12 @@ class Agent:
                 result = self._run_tool(name, args)
             finally:
                 spin.stop()
+        if _scrub_note.startswith("stripped"):   # the model must know its input was changed
+            _tail = f"\n[{_scrub_note}]"
+            if isinstance(result, dict):
+                result["text"] = str(result.get("text", "")) + _tail
+            else:
+                result = f"{result}{_tail}"
         self.record_tool_result(cid, result)
         self._cap_add_result(name, call.get("id", ""), result)  # training-capture
         if _TTY:
@@ -16773,6 +16814,7 @@ _NET_TOOLS = frozenset({
     "fetch", "curl", "http_get"})
 # Agent-internal / bookkeeping tools: no fs, no exec, no net - a distinct 'meta' icon.
 _META_TOOLS = frozenset({"update_plan", "request_compact", "note"})
+_SHELL_TOOLS = frozenset({"run_command", "background", "shell_session", "ssh", "ask_user_to_run"})
 
 
 def _tool_category(name: str, args: dict) -> str:
@@ -17582,7 +17624,7 @@ _SETTINGS_FIELDS = [
     ("window_messages", "send-window size in messages (0 = off, full history)", "int"),
     ("window_tokens", "send-window token cap: 'auto' (=ctx-reserve, default), an int (hard cap), or 0 (off)", "int_or_auto"),
     ("auto_compact", "auto-compact (self-managing context)", "bool"),
-    ("scrub_invisible", "strip invisible/zero-width/format-control unicode from model text before writing files (defeats fingerprint/watermark smuggling)", "bool"),
+    ("scrub_invisible", "strip invisible/zero-width/format-control unicode from files, messages and MCP calls the model writes, and refuse commands containing it (defeats fingerprint/watermark smuggling)", "bool"),
     ("compact_at", "compact at this fill fraction of ctx (THE lever; soft auto-follows)", "float"),
     ("compact_soft", "soft-zone start; auto-follows compact_at, or set it here to MANUALLY OVERRIDE (decouples until you set compact_at/soft_ratio again)", "float"),
     ("compact_soft_ratio", "where the soft zone opens as a fraction of the hard cap (soft = compact_at * ratio; 0.8 => 80% of the way to the cap)", "float"),
