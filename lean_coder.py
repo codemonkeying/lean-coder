@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2211   Lean-tools (plugin tools: discovery, manager)
-  L2614   MCP client (connection, manager, OAuth, discovery)
-  L3068   Providers (backend plugin registry)
-  L3345   Interactive pickers + menus (raw-mode UI engine)
-  L3720   Terminal styling (colors, formatting helpers)
-  L4018   Streaming + markdown render (model output)
-  L4791   Composer (pinned input line, editor, stdin)
-  L5799   Token accounting (calibrated context meter)
-  L6054   Config (dataclass, field registry, load/save)
-  L10257  Tool execution + text tool-call parsing
-  L10884  Remote workspace (executor client, /connect)
-  L13278  Context meter
-  L13373  Agent (turn loop, context mgmt, tool dispatch)
-  L21616  Slash-command handlers + dispatch table
-  L21758  REPL (interactive loop, session resume)
-  L22262  Worker agent (headless --agent-run)
-  L23211  Entry (CLI arg parsing, main)
+  L2214   Lean-tools (plugin tools: discovery, manager)
+  L2617   MCP client (connection, manager, OAuth, discovery)
+  L3071   Providers (backend plugin registry)
+  L3348   Interactive pickers + menus (raw-mode UI engine)
+  L3723   Terminal styling (colors, formatting helpers)
+  L4021   Streaming + markdown render (model output)
+  L4794   Composer (pinned input line, editor, stdin)
+  L5802   Token accounting (calibrated context meter)
+  L6057   Config (dataclass, field registry, load/save)
+  L10260  Tool execution + text tool-call parsing
+  L10887  Remote workspace (executor client, /connect)
+  L13281  Context meter
+  L13376  Agent (turn loop, context mgmt, tool dispatch)
+  L21627  Slash-command handlers + dispatch table
+  L21769  REPL (interactive loop, session resume)
+  L22273  Worker agent (headless --agent-run)
+  L23222  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.141"
+__version__ = "0.10.142"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.141"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.142": [
+        "Sessions: saving under a new name, renaming or starting a new session now frees the old one, so it no longer shows as in use.",
+    ],
     "0.10.141": [
         "Android/Termux: the phone is kept awake while the model is working, so replies and searches stop stalling or dropping. /set keep_awake off to disable.",
         "serp: info reads engine descriptions live from SerpApi's docs (free), and the bundled catalogue is a quarter of the size.",
@@ -13975,14 +13978,18 @@ _WAKE = _WakeLock()
 
 class Agent:
     # Every session-name change (launch, /load, /rename, /save as, stolen-session re-roll)
-    # goes through this one attribute, so the process title follows it for free.
+    # goes through this one attribute, so the process title follows it for free, and the
+    # lock on the name we leave is dropped (else it shows "in use" until we exit).
     @property
     def autosave_name(self):
         return self._autosave_name
 
     @autosave_name.setter
     def autosave_name(self, name):
+        old = getattr(self, "_autosave_name", "")
         self._autosave_name = name
+        if old and old != name:
+            _release_lock(old)           # only ever removes our own lock
         _set_proc_title(name)
 
     def __init__(self, cfg: Config):
@@ -18958,6 +18965,8 @@ def handle_save_command(agent, cfg, arg):
         # follow the rename if we were autosaving into the old name
         if getattr(agent, "autosave_name", None) == old:
             agent.autosave_name = new
+            if cfg.autosave and not cfg.incognito:
+                _write_lock(new, guard=True)
         print(green(f"renamed session '{old}' -> '{new}'."))
         return
     if "--from-worker" in parts:
@@ -19009,6 +19018,8 @@ def handle_save_command(agent, cfg, arg):
     # (To branch off an immutable checkpoint, /save under a new name.)
     if not cfg.incognito:
         agent.autosave_name = path.stem
+        if cfg.autosave:
+            _write_lock(path.stem, guard=True)
     print(green(f"saved session '{path.stem}' ({meta['turns']} msgs) -> {path}"))
     if cfg.autosave and not cfg.incognito:
         print(dim(f"  now autosaving into '{path.stem}'"))
