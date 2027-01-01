@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2217   Lean-tools (plugin tools: discovery, manager)
-  L2620   MCP client (connection, manager, OAuth, discovery)
-  L3074   Providers (backend plugin registry)
-  L3351   Interactive pickers + menus (raw-mode UI engine)
-  L3726   Terminal styling (colors, formatting helpers)
-  L4024   Streaming + markdown render (model output)
-  L4797   Composer (pinned input line, editor, stdin)
-  L5805   Token accounting (calibrated context meter)
-  L6060   Config (dataclass, field registry, load/save)
-  L10263  Tool execution + text tool-call parsing
-  L10890  Remote workspace (executor client, /connect)
-  L13284  Context meter
-  L13379  Agent (turn loop, context mgmt, tool dispatch)
-  L21630  Slash-command handlers + dispatch table
-  L21772  REPL (interactive loop, session resume)
-  L22276  Worker agent (headless --agent-run)
-  L23225  Entry (CLI arg parsing, main)
+  L2220   Lean-tools (plugin tools: discovery, manager)
+  L2623   MCP client (connection, manager, OAuth, discovery)
+  L3077   Providers (backend plugin registry)
+  L3354   Interactive pickers + menus (raw-mode UI engine)
+  L3729   Terminal styling (colors, formatting helpers)
+  L4027   Streaming + markdown render (model output)
+  L4800   Composer (pinned input line, editor, stdin)
+  L5808   Token accounting (calibrated context meter)
+  L6063   Config (dataclass, field registry, load/save)
+  L10331  Tool execution + text tool-call parsing
+  L10958  Remote workspace (executor client, /connect)
+  L13352  Context meter
+  L13447  Agent (turn loop, context mgmt, tool dispatch)
+  L21698  Slash-command handlers + dispatch table
+  L21840  REPL (interactive loop, session resume)
+  L22344  Worker agent (headless --agent-run)
+  L23293  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.143"
+__version__ = "0.10.144"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.143"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.144": [
+        "Background jobs: with a locked gpg-agent ssh key, ssh/scp/sftp now fail with one notice instead of drawing a passphrase box over a terminal.",
+    ],
     "0.10.143": [
         "llamacpp: sessions started on another provider (e.g. Claude) no longer fail with 'Missing tool call type'.",
     ],
@@ -8755,7 +8758,8 @@ def _bg_alerts_here(owner):
         if not log:
             continue
         alive = _proc_alive(pid)
-        for suffix, akind in ((".silent", "silent"), (".maxrun", "maxrun")):
+        for suffix, akind in ((".silent", "silent"), (".maxrun", "maxrun"),
+                              (".locked", "locked")):
             sc = Path(str(log) + suffix)
             try:
                 secs = sc.read_text().strip()
@@ -8788,6 +8792,12 @@ def _bg_alert_msg(items):
             head = (f"background task STILL RUNNING but silent: `{cmd}` (pid {pid}) has "
                     f"produced no output for ~{it.get('secs')}s. It was NOT killed. "
                     f"Check on it (background(pid={pid})), keep waiting, or `kill {pid}`.")
+        elif it.get("kind") == "locked":
+            head = (f"background task can't ssh, the ssh key is LOCKED: `{cmd}` (pid {pid}) "
+                    "is still running. Have the operator unlock it with ask_user_to_run: "
+                    "`export GPG_TTY=$(tty); gpg-connect-agent updatestartuptty /bye "
+                    ">/dev/null; ssh <host> true`. A job that retries then carries on by "
+                    "itself; otherwise start it again.")
         else:
             head = (f"background task hit max_runtime: `{cmd}` (pid {pid}) ran past its "
                     f"{it.get('secs')}s ceiling and is STILL RUNNING (kill_on_max=false). "
@@ -8802,6 +8812,12 @@ def _bg_clear_alert(log, akind):
     in-band watchdog re-writes it if the condition recurs (heartbeat re-arms when the
     log resumes then goes quiet again). Best-effort."""
     suffix = ".silent" if akind == "silent" else ".maxrun"
+    if akind == "locked":       # stay quiet until the key is unlocked (_SSH_SHIM clears it)
+        try:
+            os.replace(str(log) + ".locked", str(log) + ".lockseen")
+        except OSError:
+            _dbg_swallow()
+        return
     try:
         Path(str(log) + suffix).unlink()
     except OSError:
@@ -8944,6 +8960,57 @@ def run_bg_child(cfg):
     return rc
 
 
+_SSH_SHIM = r"""#!/bin/sh
+# Written by lean-coder for background jobs: with the gpg-agent ssh key locked, run
+# without the agent so no passphrase box can be drawn over someone's terminal.
+d=${0%/*}; n=${0##*/}; real=
+IFS=:; for p in $PATH; do
+  [ "$p" != "$d" ] && [ -x "$p/$n" ] && { real=$p/$n; break; }
+done; unset IFS
+[ -n "$real" ] || { echo "$n: not found" >&2; exit 127; }
+case "$SSH_AUTH_SOCK" in *gpg-agent*) ;; *) exec "$real" "$@";; esac
+if gpg-connect-agent 'KEYINFO --ssh-list' /bye 2>/dev/null </dev/null |
+   awk '$2=="KEYINFO" && $8=="P" {p=1; if ($7=="1") c=1} END {exit !(p && !c)}'; then
+  "$real" -o IdentityAgent=none "$@"; rc=$?
+  if [ $rc -eq 255 ] || { [ $n != ssh ] && [ $rc -ne 0 ]; }; then
+    echo "[ssh key locked: $n could not log in]" >&2
+    [ -n "$LC_BG_LOG" ] && [ ! -e "$LC_BG_LOG.lockseen" ] && echo 1 > "$LC_BG_LOG.locked"
+  fi
+  exit $rc
+fi
+[ -n "$LC_BG_LOG" ] && rm -f "$LC_BG_LOG.locked" "$LC_BG_LOG.lockseen"
+exec "$real" "$@"
+"""
+
+
+def _bg_ssh_env(log):
+    """Environment for a background job: ssh/scp/sftp wrappers (_SSH_SHIM) first on PATH,
+    so a job can't pop a gpg-agent passphrase box. None (inherit) when ssh doesn't go
+    through gpg-agent, or the wrappers can't be written."""
+    sock = os.environ.get("SSH_AUTH_SOCK", "")
+    if os.name == "nt" or "gpg-agent" not in os.path.basename(sock) \
+            or not shutil.which("gpg-connect-agent"):
+        return None
+    try:
+        d = CONFIG_DIR / "ssh-shim"
+        d.mkdir(parents=True, exist_ok=True)
+        for n in ("ssh", "scp", "sftp"):
+            f = d / n
+            if not f.exists() or f.read_text() != _SSH_SHIM or not os.access(f, os.X_OK):
+                tmp = d / f".{n}.{os.getpid()}"
+                tmp.write_text(_SSH_SHIM)
+                tmp.chmod(0o700)
+                os.replace(tmp, f)
+    except OSError:
+        _dbg_swallow()
+        return None
+    env = os.environ.copy()
+    rest = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != str(d)]
+    env["PATH"] = os.pathsep.join([str(d)] + rest)
+    env["LC_BG_LOG"] = str(log)
+    return env
+
+
 def _bg_spawn_detached(cmd, log, exitf, leasef, logf=None, idle_timeout=None,
                        max_runtime=None, kill_on_max=True, heartbeat_timeout=None,
                        cwd=None):
@@ -8973,7 +9040,7 @@ def _bg_spawn_detached(cmd, log, exitf, leasef, logf=None, idle_timeout=None,
                                            heartbeat_timeout=heartbeat_timeout)
         return subprocess.Popen(wrapped, shell=True,
                                 executable=_BUILTINS.Tools._shell_exe(),   # bash if present
-                                cwd=str(cwd) if cwd else None,
+                                cwd=str(cwd) if cwd else None, env=_bg_ssh_env(log),
                                 stdout=f, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL,
                                 **_detached_popen_kwargs())
@@ -9207,7 +9274,8 @@ def _bg_clean_sidecars(rec):
     log = rec.get("log")
     if log:
         for p in (Path(log), Path(str(log) + ".exit"), _bg_lease_path(log),
-                  Path(str(log) + ".silent"), Path(str(log) + ".maxrun")):
+                  Path(str(log) + ".silent"), Path(str(log) + ".maxrun"),
+                  Path(str(log) + ".locked"), Path(str(log) + ".lockseen")):
             try:
                 p.unlink()
             except OSError:
