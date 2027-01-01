@@ -30,6 +30,8 @@ __pycache__/
 !/lean-tools/dispatch_worker.py
 !/lean-tools/update.py
 !/lean-tools/brave_search.py
+!/lean-tools/serp.py
+!/lean-tools/serp_catalog.json
 !/lean-tools/diagnostics.py
 !/lean-tools/git_summary.py
 !/lean-tools/notify.py

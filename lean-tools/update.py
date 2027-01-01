@@ -12,7 +12,7 @@ adds no model tool. Run `/update` and it:
      corrupt (validates ALL before writing ANY - a partial swap could break startup);
   4. backs up your current lean_coder.py to lean_coder.py.bak, then OVERLAYS the
      bundled files in place: lean_coder.py + VERSION + shipped docs + providers/*.py|md
-     + lean-tools/*.py|md. Overlay-only: it never deletes, so your own drop-in
+     + lean-tools/*.py|md|json. Overlay-only: it never deletes, so your own drop-in
      providers / lean-tools (and any file we removed upstream) are left untouched;
   5. tells you to relaunch to run the new build.
 
@@ -65,7 +65,7 @@ _OVERLAY_DIRS = ("providers", "lean-tools", "doc")
 # .py/.md cover the plugin dirs. The README demo GIF (demos/*.gif) is a GitHub-page
 # asset only - it renders on the repo page and is NOT pushed to runtime installs, so
 # /update never ships it (dead weight in ~/.local; nobody browses it there).
-_DIR_SUFFIXES = (".py", ".md")
+_DIR_SUFFIXES = (".py", ".md", ".json")   # .json: a tool's data file (serp_catalog.json)
 
 
 # Env flag set on the self-heal re-exec so the freshly-overlaid updater doesn't
@@ -169,7 +169,7 @@ def _download_bytes(url, timeout=120):
 
 def _overlay_rel_paths(src_root: Path):
     """The relative paths in an extracted source tree that make up the overlay set:
-    the top-level shipped files plus *.py/*.md under the bundled plugin dirs. Only
+    the top-level shipped files plus *.py/*.md/*.json under the bundled plugin dirs. Only
     paths that actually exist in `src_root` are returned. Pure (fs read of src)."""
     rels = []
     for name in _ROOT_FILES:

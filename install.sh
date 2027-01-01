@@ -369,6 +369,8 @@ if [ "$SCRIPT_DIR" != "$DIR" ]; then
       run "cp -f '$SCRIPT_DIR/$d/'*.py '$DIR/$d/'"
     fi
   done
+  # the serp lean-tool's engine catalogue (the only bundled data file)
+  [ -f "$SCRIPT_DIR/lean-tools/serp_catalog.json" ] && run "cp -f '$SCRIPT_DIR/lean-tools/serp_catalog.json' '$DIR/lean-tools/'"
   # demo asset for the README (the top-of-page GIF). Best-effort; not load-bearing.
   if [ -d "$SCRIPT_DIR/demos" ]; then
     run "mkdir -p '$DIR/demos'"

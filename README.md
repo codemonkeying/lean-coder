@@ -18,6 +18,9 @@ Android / Termux:
 pkg install -y python curl && curl -fsSL https://raw.githubusercontent.com/codemonkeying/lean-coder/main/install.sh | bash
 ```
 
+While the model is working, lean-coder holds Termux's wake lock so the phone doesn't doze and drop
+the connection, then releases it (not when you run it over SSH). If you hold the wake lock yourself, `/set keep_awake off`.
+
 Options: `--with-ollama --pull` (local Ollama on Linux), `--dry-run`. The installer adds
 `~/.local/bin` to PATH in your shell rc if it isn't there. Update with `lean_coder --update`
 or `/update`.

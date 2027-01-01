@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2194   Lean-tools (plugin tools: discovery, manager)
-  L2597   MCP client (connection, manager, OAuth, discovery)
-  L3051   Providers (backend plugin registry)
-  L3328   Interactive pickers + menus (raw-mode UI engine)
-  L3703   Terminal styling (colors, formatting helpers)
-  L4001   Streaming + markdown render (model output)
-  L4774   Composer (pinned input line, editor, stdin)
-  L5782   Token accounting (calibrated context meter)
-  L6037   Config (dataclass, field registry, load/save)
-  L10238  Tool execution + text tool-call parsing
-  L10865  Remote workspace (executor client, /connect)
-  L13259  Context meter
-  L13354  Agent (turn loop, context mgmt, tool dispatch)
-  L21494  Slash-command handlers + dispatch table
-  L21636  REPL (interactive loop, session resume)
-  L22140  Worker agent (headless --agent-run)
-  L23089  Entry (CLI arg parsing, main)
+  L2211   Lean-tools (plugin tools: discovery, manager)
+  L2614   MCP client (connection, manager, OAuth, discovery)
+  L3068   Providers (backend plugin registry)
+  L3345   Interactive pickers + menus (raw-mode UI engine)
+  L3720   Terminal styling (colors, formatting helpers)
+  L4018   Streaming + markdown render (model output)
+  L4791   Composer (pinned input line, editor, stdin)
+  L5799   Token accounting (calibrated context meter)
+  L6054   Config (dataclass, field registry, load/save)
+  L10257  Tool execution + text tool-call parsing
+  L10884  Remote workspace (executor client, /connect)
+  L13278  Context meter
+  L13373  Agent (turn loop, context mgmt, tool dispatch)
+  L21616  Slash-command handlers + dispatch table
+  L21758  REPL (interactive loop, session resume)
+  L22262  Worker agent (headless --agent-run)
+  L23211  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.137"
+__version__ = "0.10.141"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,23 @@ __version__ = "0.10.137"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.141": [
+        "Android/Termux: the phone is kept awake while the model is working, so replies and searches stop stalling or dropping. /set keep_awake off to disable.",
+        "serp: info reads engine descriptions live from SerpApi's docs (free), and the bundled catalogue is a quarter of the size.",
+    ],
+    "0.10.140": [
+        "serp: events searches find results again, soonest first, and the date filter (today, weekend, month...) works.",
+        "serp: a connection that fails before the search is sent no longer counts as a used credit.",
+    ],
+    "0.10.139": [
+        "serp: directions show real turns, places show today's hours, flights show layovers and the usual price range, hotels show amenities and deals.",
+        "serp: a daily cap of 20 searches is now on by default (/serp cap N or off), currency follows your country, and credits count down as you search.",
+        "serp: naming a place in the search now beats your saved location, and find picks better engines.",
+    ],
+    "0.10.138": [
+        "new: serp tool for live lookups through SerpApi - places, events, directions, shopping, flights, hotels, reviews, and 235 engines in all. Off by default.",
+        "To use it, put your key in ~/.config/leancoder/serpapi.key, enable serp in /tools, then /reload. New searches use SerpApi credits; /serp shows what's left and sets a daily cap.",
+    ],
     "0.10.137": [
         "Hidden characters are now stripped from messages and MCP calls the model writes, not just files. More kinds are caught.",
         "A shell command containing hidden characters is refused and the model is told which ones, so it can't quietly hit a different file.",
@@ -2376,7 +2393,7 @@ def _lean_tools_dirs(cfg):
 
 # Bundled lean-tools NOT switched on for a fresh install: notify monkeypatches the turn
 # loop and pops a desktop toast on every confirm / long turn - opt in via /tools.
-_DEFAULT_OFF_LEAN_TOOLS = ("diagnostics", "notify", "symbols", "word_count")   # off by default; files stay, enable if wanted
+_DEFAULT_OFF_LEAN_TOOLS = ("diagnostics", "notify", "serp", "symbols", "word_count")   # off by default; files stay, enable if wanted
 
 
 def _bundled_lean_tool_names():
@@ -6375,6 +6392,7 @@ class Config:
                                      # whose full args auto-print after the call line
                                      # (see /expand); default = none (diffs stay
                                      # collapsed to the call line; /expand shows them)
+    keep_awake: bool = True          # Android/Termux: hold the wake lock while a turn runs
     session_time: bool = True        # send the current date/time (DTG) in the session env
     show_snapshots: bool = False     # show pre-compaction safety snapshots in the /load
                                      # picker + /session list (off = hidden so they don't
@@ -6774,6 +6792,7 @@ _SCALAR_FIELDS = (
     ("worker_max_children",       2,                   True),
     ("worker_checkpoint",         False,               True),
     ("session_time",              True,                True),
+    ("keep_awake",                True,                True),
     ("approval",                  "session",           False),
     ("confirm_reads",             False,               False),
     ("auto_reconnect",            False,               False),
@@ -13856,6 +13875,104 @@ class CompactionTail:
         return None
 
 
+class _WakeLock:
+    """Android only: hold Termux's wake lock while a turn runs. With the screen off the CPU
+    naps between packets, so timers stall and connections drop. The commands take seconds,
+    so a background thread runs them. Released `linger` seconds after the last turn ends.
+    Sessions share a file lock, so one going idle can't release it under another."""
+    linger = 20.0
+
+    def __init__(self):
+        self.cv, self.depth, self.until = threading.Condition(), 0, 0.0
+        self.thread, self.fh, self.held = None, None, False
+
+    @staticmethod
+    def available() -> bool:
+        # Not over ssh: with no Termux window open, releasing the lock makes Termux stop itself, sshd included.
+        return ("com.termux" in os.environ.get("PREFIX", "") and fcntl is not None
+                and not os.environ.get("SSH_CONNECTION")
+                and bool(shutil.which("termux-wake-lock") and shutil.which("termux-wake-unlock")))
+
+    @staticmethod
+    def _run(cmd):
+        try:
+            subprocess.run([cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _open(self):
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        return open(CONFIG_DIR / ".wakelock", "a")
+
+    def _sole(self) -> bool:
+        """Trade our shared lock for the exclusive one; False = another session still needs it."""
+        try:
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def _loop(self):
+        while True:
+            with self.cv:
+                while True:
+                    left = self.until - time.monotonic()
+                    want = self.depth > 0 or left > 0
+                    if want != self.held:
+                        break
+                    self.cv.wait(None if self.depth or not want else left)
+            try:
+                if want:
+                    self.fh = self._open()
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_SH)
+                    self.held = True
+                    self._run("termux-wake-lock")
+                else:
+                    if self._sole():
+                        self._run("termux-wake-unlock")
+                    self.held = False
+                    self.fh.close()
+            except OSError:
+                _dbg_swallow()
+                return            # no lock file: leave the phone's own behaviour alone
+
+    @contextmanager
+    def hold(self, on=True):
+        if not (on and self.available()):
+            yield
+            return
+        with self.cv:
+            self.depth += 1
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._loop, daemon=True, name="wakelock")
+                self.thread.start()
+                atexit.register(self.close)
+            self.cv.notify_all()
+        try:
+            yield
+        finally:
+            with self.cv:
+                self.depth -= 1
+                self.until = time.monotonic() + self.linger
+                self.cv.notify_all()
+
+    def close(self):
+        """At exit: release without making the user wait. The child keeps the file lock until it's done."""
+        if not self.held:
+            return
+        self.held = False
+        try:
+            if self._sole():
+                subprocess.Popen(["termux-wake-unlock"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(self.fh.fileno(),))
+        except (OSError, ValueError):
+            pass
+
+
+_WAKE = _WakeLock()
+
+
 class Agent:
     # Every session-name change (launch, /load, /rename, /save as, stolen-session re-roll)
     # goes through this one attribute, so the process title follows it for free.
@@ -15576,6 +15693,10 @@ class Agent:
             return tmpl
 
     def run_turn(self, user_input: str, is_model_generated: bool = False):
+        with _WAKE.hold(getattr(self.cfg, "keep_awake", True)):
+            return self._run_turn(user_input, is_model_generated)
+
+    def _run_turn(self, user_input: str, is_model_generated: bool = False):
         # A take-over that landed in the gap before this turn (queued input, autostart,
         # bg wake) forks us to a fresh name BEFORE we mark busy and run the turn.
         try:
@@ -17601,6 +17722,7 @@ _SETTINGS_FIELDS = [
     ("approval", "approval mode", tuple(APPROVAL_MODES)),
     ("composer", "composer (pinned input)", "bool"),
     ("autosave", "autosave session (auto-load last on start)", "bool"),
+    ("keep_awake", "Android/Termux: keep the phone awake while the model is working", "bool"),
     ("session_time", "tell the model the current date/time (DTG) each turn", "bool"),
     ("auto_update", "on launch, self-update to the latest published build (needs the 'update' lean-tool)", "bool"),
     ("command_timeout", "run_command timeout (s)", "int"),

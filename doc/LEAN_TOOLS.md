@@ -63,11 +63,16 @@ live in [lean-tools/builtins.py](../lean-tools/builtins.py); always loaded.
 ## Bundled lean-tools
 
 In [lean-tools/](../lean-tools/), listed by `/tools`. On by default except
-`diagnostics`, `notify`, `symbols`, `word_count`.
+`diagnostics`, `notify`, `serp`, `symbols`, `word_count`.
 
 `git_summary`, `symbols`, `diagnostics`, `word_count`, `web_fetch`, `brave_search`,
 `view`, `ssh`, `shell_session`, `dispatch_worker` and `board` ([WORKERS.md](WORKERS.md)),
-`notify`, `provision`, `update`.
+`notify`, `provision`, `update`, `serp`.
+
+`serp` looks things up through [SerpApi](https://serpapi.com) (places, flights, hotels,
+shopping and 235 engines in all). Put your key in `~/.config/leancoder/serpapi.key`
+(`chmod 600`) or `LEANCODER_SERPAPI_KEY`, enable it with `/tools`, then `/reload`. Each new
+search uses a credit; `/serp` shows what's left and sets the daily cap (20 by default), location, country and currency.
 
 Templates in [examples/lean-tools/](../examples/lean-tools/): `reverse_file.py`,
 `weather.py`, `session_info.py`.
