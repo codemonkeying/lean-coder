@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2214   Lean-tools (plugin tools: discovery, manager)
-  L2617   MCP client (connection, manager, OAuth, discovery)
-  L3071   Providers (backend plugin registry)
-  L3348   Interactive pickers + menus (raw-mode UI engine)
-  L3723   Terminal styling (colors, formatting helpers)
-  L4021   Streaming + markdown render (model output)
-  L4794   Composer (pinned input line, editor, stdin)
-  L5802   Token accounting (calibrated context meter)
-  L6057   Config (dataclass, field registry, load/save)
-  L10260  Tool execution + text tool-call parsing
-  L10887  Remote workspace (executor client, /connect)
-  L13281  Context meter
-  L13376  Agent (turn loop, context mgmt, tool dispatch)
-  L21627  Slash-command handlers + dispatch table
-  L21769  REPL (interactive loop, session resume)
-  L22273  Worker agent (headless --agent-run)
-  L23222  Entry (CLI arg parsing, main)
+  L2217   Lean-tools (plugin tools: discovery, manager)
+  L2620   MCP client (connection, manager, OAuth, discovery)
+  L3074   Providers (backend plugin registry)
+  L3351   Interactive pickers + menus (raw-mode UI engine)
+  L3726   Terminal styling (colors, formatting helpers)
+  L4024   Streaming + markdown render (model output)
+  L4797   Composer (pinned input line, editor, stdin)
+  L5805   Token accounting (calibrated context meter)
+  L6060   Config (dataclass, field registry, load/save)
+  L10263  Tool execution + text tool-call parsing
+  L10890  Remote workspace (executor client, /connect)
+  L13284  Context meter
+  L13379  Agent (turn loop, context mgmt, tool dispatch)
+  L21630  Slash-command handlers + dispatch table
+  L21772  REPL (interactive loop, session resume)
+  L22276  Worker agent (headless --agent-run)
+  L23225  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.142"
+__version__ = "0.10.143"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.142"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.143": [
+        "llamacpp: sessions started on another provider (e.g. Claude) no longer fail with 'Missing tool call type'.",
+    ],
     "0.10.142": [
         "Sessions: saving under a new name, renaming or starting a new session now frees the old one, so it no longer shows as in use.",
     ],

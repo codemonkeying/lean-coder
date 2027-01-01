@@ -20,7 +20,8 @@ BACKEND: `llama-server -m model.gguf --port 8080 --jinja`
 SERVER-SIDE TOOL-USE NOTES (stock llama-server):
   - Multi-turn tool use needs each replayed assistant tool_call to carry the strict
     OpenAI shape {"id","type":"function","function":{...}} or --jinja 500s with
-    "Missing tool call type" on turn 2+. We emit that shape (see _consume).
+    "Missing tool call type" on turn 2+. We emit that shape (see _consume), and
+    _wire_messages adds it to calls saved by another provider (Claude, ollama).
   - Verify the loaded template actually supports tools: GET {base}/props ->
     chat_template_tool_use should be present.
   - Qwen models: if calls come back as literal `<function=...>` text instead of
@@ -539,7 +540,7 @@ class LlamaCppClient:
         base, raw = _check(model)
         body = {
             "model":       raw,        # router mode (--models-preset): selects/loads the model
-            "messages":    messages,
+            "messages":    _wire_messages(messages),
             "stream":      True,
             # Usage chunk (prompt/completion tokens) is opt-in, as on OpenAI; timings
             # carry decode time + slot-cache hits. Unknown keys are ignored server-side.
@@ -605,6 +606,24 @@ class LlamaCppClient:
             raise RuntimeError(
                 f"request to {_label(base)} failed: {e}\n"
                 f"start it with: llama-server -m model.gguf --port 8080 --jinja") from None
+
+
+def _wire_messages(messages):
+    """Copies with every tool call in the strict OpenAI shape. A session started on another
+    provider has calls with no "type" and dict arguments, which llama-server rejects."""
+    out = []
+    for m in messages:
+        if m.get("tool_calls"):
+            calls = []
+            for c in m["tool_calls"]:
+                fn = dict(c.get("function") or {})
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    fn["arguments"] = json.dumps(args or {})
+                calls.append({**c, "type": "function", "function": fn})
+            m = {**m, "tool_calls": calls}
+        out.append(m)
+    return out
 
 
 def _make_client(cfg):
