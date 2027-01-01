@@ -464,9 +464,7 @@ class _GroqClient:
                          "User-Agent": _UA},  # sweep-ok
             )
             try:
-                with urllib.request.urlopen(
-                        req,
-                        timeout=(getattr(self.cfg, "gen_connect_timeout", None) or 600)) as resp:
+                with _lc["open_tiered"](req, self.cfg) as resp:
                     _learn_rl(model, resp.headers)
                     result = self._consume(resp, should_abort)
                     if led:

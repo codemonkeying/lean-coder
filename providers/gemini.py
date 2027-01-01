@@ -707,9 +707,7 @@ class _GeminiClient:
                 headers={"Content-Type": "application/json", "x-goog-api-key": key},  # sweep-ok
             )
             try:
-                with urllib.request.urlopen(
-                        req,
-                        timeout=(getattr(self.cfg, "gen_connect_timeout", None) or 600)) as resp:
+                with _lc["open_tiered"](req, self.cfg) as resp:
                     result = self._consume(resp, should_abort)
                     if led:
                         led.record(model, self._last_in_total, self.last_out_tokens or 0, 200)

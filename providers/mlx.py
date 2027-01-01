@@ -203,7 +203,7 @@ class MLXClient:
         send, _eff, _src = self.resolve_sampling(full=True)
         body = {
             "model":          self.cfg.active_model(),
-            "messages":       messages,
+            "messages":       _wire_messages(messages),
             # Always send it: mlx_lm.server's own default when omitted is small.
             # Unlimited (max_out 0) = the context window, the real ceiling.
             "max_tokens":     _max_out(self.cfg) or _ctx_window(self.cfg),
@@ -236,11 +236,9 @@ class MLXClient:
             headers=_headers(),
             method="POST")
         try:
-            # Generous timeout: MLX cold-loads a model on first request (downloads
-            # from HF if absent), and a heavy multi-turn probe can take minutes.
-            with urllib.request.urlopen(
-                    req,
-                    timeout=(getattr(self.cfg, "gen_connect_timeout", None) or 600)) as resp:
+            # Quick on a dead host, patient with a live one: MLX cold-loads a model on
+            # first request (downloads from HF if absent), which can take minutes.
+            with _lc["open_tiered"](req, self.cfg) as resp:
                 return self._consume(resp, should_abort, tools)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:300]
@@ -249,6 +247,24 @@ class MLXClient:
             raise RuntimeError(
                 f"request to {_base()} failed: {e}\n"
                 f"start it with: mlx_lm.server --model <repo> --port 8080") from None
+
+
+def _wire_messages(messages):
+    """Copies with every tool call in the strict OpenAI shape. A session started on another
+    provider has calls with no "type" and dict arguments, which a strict server or chat template rejects."""
+    out = []
+    for m in messages:
+        if m.get("tool_calls"):
+            calls = []
+            for c in m["tool_calls"]:
+                fn = dict(c.get("function") or {})
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    fn["arguments"] = json.dumps(args or {})
+                calls.append({**c, "type": "function", "function": fn})
+            m = {**m, "tool_calls": calls}
+        out.append(m)
+    return out
 
 
 def _make_client(cfg):

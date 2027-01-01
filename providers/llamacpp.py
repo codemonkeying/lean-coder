@@ -50,6 +50,7 @@ Free + local, like ollama - not gated behind EVAL_ALLOW_PAID.
 import http.client
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -159,8 +160,10 @@ def _props_ctx(base, model, timeout=3):
             req = urllib.request.Request(url, headers=_headers(base), method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
-        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        except (urllib.error.HTTPError, http.client.HTTPException, ValueError):
             continue
+        except OSError:             # no answer at all: the plain URL would only wait again
+            return None
         if not isinstance(d, dict):
             continue
         n = (d.get("default_generation_settings") or {}).get("n_ctx") or d.get("n_ctx")
@@ -213,8 +216,10 @@ def _props_card(base, model, timeout=3):
             req = urllib.request.Request(url, headers=_headers(base), method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
-        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        except (urllib.error.HTTPError, http.client.HTTPException, ValueError):
             continue
+        except OSError:             # no answer at all: the plain URL would only wait again
+            return None
         g = (d.get("default_generation_settings") or {}) if isinstance(d, dict) else {}
         g = g.get("params") if isinstance(g.get("params"), dict) else g
         card = {}
@@ -358,6 +363,25 @@ def _check(model):
     if raw not in [m["id"] for m in got]:
         raise RuntimeError(f"llama-server {_label(base)} doesn't have {raw} - /model to pick another")
     return base, raw
+
+
+def _fail_if_unreachable(base, cfg):
+    """Single server, before a request: raise if its port gives no answer at all, so a
+    switched-off box fails once instead of after every lookup has timed out in turn.
+    Anything else (refused, bad name) is left to the request, which fails at once."""
+    u = urllib.parse.urlsplit(base)
+    try:
+        host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        if not host or (u.scheme in urllib.request.getproxies()
+                        and not urllib.request.proxy_bypass(host)):
+            return                          # a proxy makes the connection, not us
+        wait = min(getattr(cfg, "gen_connect_timeout", None) or 10, _CHECK_TIMEOUT)
+        socket.create_connection((host, port), timeout=wait).close()
+    except (socket.timeout, TimeoutError):
+        raise RuntimeError(f"llama-server {_label(base)} isn't answering"
+                           " - start it, or /model to pick another") from None
+    except (OSError, ValueError):
+        return
 
 
 def _probe(base, raw):
@@ -538,6 +562,8 @@ class LlamaCppClient:
 
         model = self.cfg.active_model()
         base, raw = _check(model)
+        if not _strict(model):
+            _fail_if_unreachable(base, self.cfg)
         body = {
             "model":       raw,        # router mode (--models-preset): selects/loads the model
             "messages":    _wire_messages(messages),

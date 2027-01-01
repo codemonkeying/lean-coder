@@ -659,9 +659,7 @@ class _ApiKeyClient:
                 headers=hdrs,
             )
             try:
-                with urllib.request.urlopen(
-                        req,
-                        timeout=(getattr(self.cfg, "gen_connect_timeout", None) or 600)) as resp:
+                with _lc["open_tiered"](req, self.cfg) as resp:
                     self._last_rl = _rl_only(resp.headers)
                     return self._consume_urllib(resp, should_abort)
             except _TransientStreamError as e:

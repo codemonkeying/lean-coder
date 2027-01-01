@@ -474,9 +474,7 @@ class _OpenAIClient:
                          "User-Agent": _UA},  # sweep-ok
             )
             try:
-                with urllib.request.urlopen(
-                        req,
-                        timeout=(getattr(self.cfg, "gen_connect_timeout", None) or 600)) as resp:
+                with _lc["open_tiered"](req, self.cfg) as resp:
                     return self._consume(resp, should_abort)
             except urllib.error.HTTPError as e:
                 body = e.read().decode(errors="replace")

@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2220   Lean-tools (plugin tools: discovery, manager)
-  L2623   MCP client (connection, manager, OAuth, discovery)
-  L3077   Providers (backend plugin registry)
-  L3354   Interactive pickers + menus (raw-mode UI engine)
-  L3729   Terminal styling (colors, formatting helpers)
-  L4027   Streaming + markdown render (model output)
-  L4800   Composer (pinned input line, editor, stdin)
-  L5808   Token accounting (calibrated context meter)
-  L6063   Config (dataclass, field registry, load/save)
-  L10331  Tool execution + text tool-call parsing
-  L10958  Remote workspace (executor client, /connect)
-  L13352  Context meter
-  L13447  Agent (turn loop, context mgmt, tool dispatch)
-  L21698  Slash-command handlers + dispatch table
-  L21840  REPL (interactive loop, session resume)
-  L22344  Worker agent (headless --agent-run)
-  L23293  Entry (CLI arg parsing, main)
+  L2225   Lean-tools (plugin tools: discovery, manager)
+  L2628   MCP client (connection, manager, OAuth, discovery)
+  L3082   Providers (backend plugin registry)
+  L3359   Interactive pickers + menus (raw-mode UI engine)
+  L3734   Terminal styling (colors, formatting helpers)
+  L4032   Streaming + markdown render (model output)
+  L4805   Composer (pinned input line, editor, stdin)
+  L5813   Token accounting (calibrated context meter)
+  L6068   Config (dataclass, field registry, load/save)
+  L10336  Tool execution + text tool-call parsing
+  L10963  Remote workspace (executor client, /connect)
+  L13357  Context meter
+  L13452  Agent (turn loop, context mgmt, tool dispatch)
+  L21708  Slash-command handlers + dispatch table
+  L21850  REPL (interactive loop, session resume)
+  L22354  Worker agent (headless --agent-run)
+  L23303  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.144"
+__version__ = "0.10.145"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,11 @@ __version__ = "0.10.144"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.145": [
+        "Providers: mlx, kilo, groq, openai, openrouter, ovh, gemini and anthropic_api now wait for a reply that is slow to start instead of giving up after 10 seconds.",
+        "mlx: sessions started on another provider now send their saved tool calls in the right format.",
+        "llamacpp: a single server that is switched off fails in about 5 seconds, and /model llamacpp:<name> works with several servers when only one has that model.",
+    ],
     "0.10.144": [
         "Background jobs: with a locked gpg-agent ssh key, ssh/scp/sftp now fail with one notice instead of drawing a passphrase box over a terminal.",
     ],
@@ -20184,6 +20189,11 @@ def _resolve_model_arg(arg, sel_rows):
             cand = [r for r in sel_rows if r["provider"] == p and r["model"] == m]
             if cand:
                 return cand[0]
+            # '<id> @ host:port' rows: the id alone will do if only one server has it
+            on_host = [r for r in sel_rows if r["provider"] == p
+                       and r["model"].rpartition(" @ ")[0] == m]
+            if m and len(on_host) == 1:
+                return on_host[0]
     # The same id can exist on several providers (e.g. an openrouter model also on
     # kilo): the CURRENT provider wins, then list order.
     def _pick(rows):

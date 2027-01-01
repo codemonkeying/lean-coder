@@ -505,8 +505,7 @@ class _OvhClient:
                 headers={"Content-Type": "application/json", "User-Agent": "lean-coder"},
             )
             try:
-                with urllib.request.urlopen(
-                        req, timeout=(getattr(self.cfg, "gen_connect_timeout", None) or 600)) as resp:
+                with _lc["open_tiered"](req, self.cfg) as resp:
                     result = self._consume(resp, should_abort)
                     _record(model, self._last_in_total, self.last_out_tokens or 0, 200)
                     self.last_served = model
