@@ -550,6 +550,9 @@ class _OvhClient:
                     continue
                 raise RuntimeError(f"API {e.code}: {body[:400]}") from None
             except (urllib.error.URLError, ConnectionError, OSError) as e:
+                silent = _lc["no_reply"](e, self.cfg)
+                if silent:
+                    raise RuntimeError(silent) from None
                 if attempt < _MAX_RETRIES:
                     attempt += 1
                     detail = str(getattr(e, "reason", None) or e) or type(e).__name__

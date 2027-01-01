@@ -692,6 +692,9 @@ class _ApiKeyClient:
                 _err.status = e.code
                 raise _err from None
             except (urllib.error.URLError, ConnectionError, OSError) as e:
+                silent = _lc["no_reply"](e, self.cfg)
+                if silent:
+                    raise RuntimeError(silent) from None
                 # Transport failure (dropped connection, TLS reset, DNS blip) - no
                 # HTTP status. Retry with backoff like a 5xx; a bad message never
                 # surfaces empty.

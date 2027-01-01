@@ -674,6 +674,9 @@ class _KiloClient:
                         continue
                 raise RuntimeError(f"API {e.code}: {body[:400]}") from None
             except (urllib.error.URLError, ConnectionError, OSError) as e:
+                silent = _lc["no_reply"](e, self.cfg)
+                if silent:
+                    raise RuntimeError(silent) from None
                 # Transport failure (dropped connection, TLS reset, DNS blip) - no
                 # HTTP status. Retry with backoff; a bad message never surfaces empty.
                 if attempt < _MAX_RETRIES:

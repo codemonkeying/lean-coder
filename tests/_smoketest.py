@@ -11592,6 +11592,56 @@ try:
 finally:
     _sl_srv.shutdown(); _sl_srv.server_close()
 
+# A server that takes the request and never answers: stop after one full wait, whether
+# it goes silent before the headers or after them. A dropped connection still retries.
+_nr_hits, _nr_mode, _nr_go = [], ["headers"], _sl_th.Event()
+class _NeverReplies(_sl_hs.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        _nr_hits.append(1)
+        if _nr_mode[0] == "drop":
+            self.close_connection = True
+            return
+        try:
+            if _nr_mode[0] == "body":
+                self.send_response(200); self.end_headers(); self.wfile.flush()
+            _nr_go.wait(5)
+        except OSError:
+            pass
+        self.close_connection = True
+    def log_message(self, *a): pass
+_nr_srv = _sl_hs.ThreadingHTTPServer(("127.0.0.1", 0), _NeverReplies)
+_nr_srv.daemon_threads = True
+_sl_th.Thread(target=_nr_srv.serve_forever, daemon=True).start()
+try:
+    for _pn in ("kilo", "groq", "openai", "openrouter", "ovh", "gemini", "anthropic_api"):
+        _pm = lc._load_lean_tool(Path(lc.__file__).parent / "providers" / f"{_pn}.py")
+        _pc = lc.Config(provider=_pn)
+        _pc.model = "m:free" if _pn in ("openrouter", "kilo") else "m"
+        _pc.gen_connect_timeout, _pc.gen_ttft_timeout = 5, 0.3
+        _pm.setup({**vars(lc), "CONFIG_DIR": Path(_tf_kp.mkdtemp())}, _pc)
+        _pm._API_BASE = f"http://127.0.0.1:{_nr_srv.server_port}"
+        _pm._api_key = lambda: "k"
+        _pm._ensure_models = lambda *a, **k: {}
+        _pm._MAX_RETRIES = 2
+        _pm._backoff = lambda *a, **k: 0
+        _pm._interruptible_sleep = lambda *a, **k: True
+        _cl = _pm._make_client(_pc)
+        if _pn == "ovh":
+            _cl._wait = lambda *a, **k: None
+        for _nr_mode[0], _nr_want in (("headers", 1), ("body", 1), ("drop", 3)):
+            _nr_hits.clear()
+            try:
+                with quiet():
+                    _nr_out = _cl.chat([{"role": "user", "content": "x"}], [], None)
+            except Exception as e:
+                _nr_out = str(e)
+            check(f"{_pn}: silent server ({_nr_mode[0]}) gets {_nr_want} request(s)",
+                  len(_nr_hits) == _nr_want
+                  and ("sent no reply" in str(_nr_out)) == (_nr_want == 1), (_nr_out, len(_nr_hits)))
+finally:
+    _nr_go.set(); _nr_srv.shutdown(); _nr_srv.server_close()
+
 # regression: provider waits (_visible_wait) run while the Composer stands in
 # for sys.stdout; it used to lack isatty() and crashed the REPL mid-turn.
 check("composer: isatty() exists and is False", lc.Composer().isatty() is False)

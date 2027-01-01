@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2225   Lean-tools (plugin tools: discovery, manager)
-  L2628   MCP client (connection, manager, OAuth, discovery)
-  L3082   Providers (backend plugin registry)
-  L3359   Interactive pickers + menus (raw-mode UI engine)
-  L3734   Terminal styling (colors, formatting helpers)
-  L4032   Streaming + markdown render (model output)
-  L4805   Composer (pinned input line, editor, stdin)
-  L5813   Token accounting (calibrated context meter)
-  L6068   Config (dataclass, field registry, load/save)
-  L10336  Tool execution + text tool-call parsing
-  L10963  Remote workspace (executor client, /connect)
-  L13357  Context meter
-  L13452  Agent (turn loop, context mgmt, tool dispatch)
-  L21708  Slash-command handlers + dispatch table
-  L21850  REPL (interactive loop, session resume)
-  L22354  Worker agent (headless --agent-run)
-  L23303  Entry (CLI arg parsing, main)
+  L2228   Lean-tools (plugin tools: discovery, manager)
+  L2631   MCP client (connection, manager, OAuth, discovery)
+  L3085   Providers (backend plugin registry)
+  L3363   Interactive pickers + menus (raw-mode UI engine)
+  L3738   Terminal styling (colors, formatting helpers)
+  L4036   Streaming + markdown render (model output)
+  L4832   Composer (pinned input line, editor, stdin)
+  L5840   Token accounting (calibrated context meter)
+  L6095   Config (dataclass, field registry, load/save)
+  L10363  Tool execution + text tool-call parsing
+  L10990  Remote workspace (executor client, /connect)
+  L13384  Context meter
+  L13479  Agent (turn loop, context mgmt, tool dispatch)
+  L21735  Slash-command handlers + dispatch table
+  L21877  REPL (interactive loop, session resume)
+  L22381  Worker agent (headless --agent-run)
+  L23330  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.145"
+__version__ = "0.10.146"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.145"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.146": [
+        "Providers: if a hosted server accepts the request but sends nothing for the full gen_ttft_timeout (10 minutes by default), the turn now stops and says so instead of retrying the same long wait. Dropped connections and overloads still retry.",
+    ],
     "0.10.145": [
         "Providers: mlx, kilo, groq, openai, openrouter, ovh, gemini and anthropic_api now wait for a reply that is slow to start instead of giving up after 10 seconds.",
         "mlx: sessions started on another provider now send their saved tool calls in the right format.",
@@ -3092,6 +3095,7 @@ PROVIDER_API_NAMES = (
     "Spinner", "THINK_FRAMES", "MarkdownStream",
     # streaming + parsing
     "consume_openai_stream", "upstream_error_of", "stream_tiered", "open_tiered",
+    "no_reply",
     "StreamStall", "parse_text_tool_calls", "messages_tokens",
     # config, sampling, rate limits
     "CONFIG_DIR", "save_config", "autosave_config", "sampling_for", "hosted_sampling",
@@ -4042,6 +4046,7 @@ class StreamStall(ConnectionError):
     mid-flight (inter-token deadline tripped)."""
     def __init__(self, kind, where=""):
         self.kind = kind
+        self.no_reply = kind == "prefill"     # see no_reply()
         what = "first token" if kind == "prefill" else "next token"
         loc = f" from {where}" if where else ""
         super().__init__(
@@ -4145,7 +4150,29 @@ def open_tiered(req, cfg):
     opener = urllib.request.build_opener(
         _TieredHTTPHandler(connect_to, read_to),
         _TieredHTTPSHandler(connect_to, read_to))
-    return opener.open(req)
+    t0 = time.monotonic()
+    try:
+        return opener.open(req)
+    except OSError as e:
+        # A bare timeout is the wait for headers. urllib wraps connect and send timeouts
+        # in URLError; only a send that stalled can have used the whole read budget.
+        why = getattr(e, "reason", e)
+        if isinstance(why, socket.timeout) and why.errno is None and (
+                why is e or time.monotonic() - t0 >= max(read_to, connect_to)):
+            e.no_reply = True
+        raise
+
+
+def no_reply(e, cfg):
+    """The error to show when a send failed because the server took the connection but
+    sent nothing for the whole gen_ttft_timeout, else "". Retry loops stop on it:
+    each retry could cost the same long wait again."""
+    if not getattr(e, "no_reply", False):
+        return ""
+    secs = getattr(cfg, "gen_ttft_timeout", None) or 600
+    took = f"{secs / 60:g} min" if secs >= 60 else f"{secs:g}s"
+    return (f"the server accepted the connection but sent no reply for {took}, so it was "
+            "not retried. Send again to retry, or change the wait with gen_ttft_timeout.")
 
 
 def stream_tiered(resp, cfg, where="", idle=None):
@@ -6161,7 +6188,7 @@ class Config:
     # --- ollama streaming timeouts (3-tier). Prod defaults preserve the old
     # single 600s socket timeout byte-for-byte; raise/lower per box or in eval. ---
     gen_connect_timeout: float = 10.0  # ollama: TCP connect-phase deadline (s)
-    gen_ttft_timeout: float = 600.0    # ollama: read deadline until the FIRST token
+    gen_ttft_timeout: float = 600.0    # read deadline until the FIRST token
                                        # arrives (catches a prefill stall - server
                                        # accepts then emits nothing). 600 = old default.
     gen_idle_timeout: "float | None" = None  # ollama: max gap BETWEEN tokens during
@@ -17836,7 +17863,7 @@ _SETTINGS_FIELDS = [
     ("compact_emergency", "compact emergency threshold (fraction of ctx)", "float"),
     ("auto_num_ctx", "ollama: detect num_ctx at startup", "bool"),
     ("gen_connect_timeout", "ollama: TCP connect deadline (s)", "float"),
-    ("gen_ttft_timeout", "ollama: read deadline until first token (s)", "float"),
+    ("gen_ttft_timeout", "how long to wait for a reply to start (s)", "float"),
     ("gen_idle_timeout", "ollama: max gap between tokens (s; blank = off)", "float"),
     ("compact_min_interval", "min seconds between compactions", "float"),
     ("autostart_after_compact", "auto-continue the turn after a compaction (on by default; runs at once, ^C interrupts)", "bool"),
