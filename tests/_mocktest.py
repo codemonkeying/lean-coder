@@ -721,6 +721,359 @@ finally:
     sys.stdin = _old_stdin
     _os.close(_w)
 
+# --- context limit: long runs against a llama-server that refuses what doesn't fit ------
+print("\n--- scenario: context limit ---")
+import contextlib as _cl, io as _cio, re as _cre
+_lcp = lc._load_lean_tool(Path(lc.__file__).parent / "providers" / "llamacpp.py")
+_CL = {}
+
+
+class _CtxSrv(BaseHTTPRequestHandler):
+    """Counts tokens its own way (not chars/4) and answers 400 like llama-server."""
+    def log_message(self, *a): pass
+
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path.startswith("/props"):
+            return self._json(200, {"default_generation_settings": {"n_ctx": _CL["says"]}})
+        self._json(200, {"data": [{"id": "m"}]})
+
+    def do_POST(self):
+        d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        text = json.dumps(d["messages"]) + json.dumps(d.get("tools") or [])
+        digits = len(_cre.findall(r"\d", text))
+        n = int((len(text) - digits) / _CL["cpt"] + digits)     # digits: 1 token each
+        _CL["sizes"].append(n)
+        if n >= _CL["real"]:
+            _CL["refused"] += 1
+            return self._json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
+                "message": f"request ({n} tokens) exceeds the available context size "
+                           f"({_CL['real']} tokens), try increasing it",
+                "n_prompt_tokens": n, "n_ctx": _CL["real"]}})
+        last = d["messages"][-1]
+        call = None
+        if last["role"] == "user" and lc.COMPACT_MARK in str(last["content"]):
+            _CL["asks"] += 1
+            _CL["ask_seen"].append("FIRST-ASK" in text)
+            M, P, S = lc.COMPACT_MARK, lc.PLAN_MARK, lc.SELFPROMPT_MARK
+            out = (f"{M}\nGOAL: read the files. Several are read and none had anything odd in them; "
+                   f"the rest still need reading, one at a time, in order.\n{M}\n{P}\nGOAL: g\nTODO:\n- [ ] x\n{P}\n"
+                   f"{S}\nread the next file\n{S}") if _CL["good"] else ""
+        elif _CL["step"] < _CL["steps"]:
+            _CL["step"] += 1
+            if _CL["big_args"]:
+                out, call = "", {"index": 0, "id": f"c{_CL['step']}", "type": "function", "function": {
+                    "name": "write_file", "arguments": json.dumps(
+                        {"path": "out.txt", "content": f"step {_CL['step']} " + "some words " * 500})}}
+            else:
+                out, call = "", {"index": 0, "id": f"c{_CL['step']}", "type": "function", "function": {
+                "name": "read_file", "arguments": json.dumps({"path": _CL["file"](_CL["step"])})}}
+        else:
+            out = "ALL-DONE"
+        delta = {"tool_calls": [call]} if call else {"content": out}
+        self.send_response(200); self.end_headers()
+        for ev in ({"choices": [{"delta": delta, "finish_reason": None}]},
+                   {"choices": [{"delta": {}, "finish_reason": "tool_calls" if call else "stop"}]},
+                   {"choices": [], "usage": {"prompt_tokens": n, "completion_tokens": 20}}):
+            self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+_csrv = HTTPServer(("127.0.0.1", 0), _CtxSrv)
+threading.Thread(target=_csrv.serve_forever, daemon=True).start()
+(FIX / "prose.txt").write_text("\n".join(f"line with some ordinary words in it" for _ in range(200)))
+(FIX / "digits.txt").write_text("\n".join("8273645519028374650192837465" for _ in range(330)))
+
+
+def _ctx_run(steps=40, says=32768, real=None, cpt=3.3, good=True, file=None, prompt="FIRST-ASK: read them", before=None,
+             big_args=False, **kw):
+    _CL.update(says=says, real=real or says, cpt=cpt, good=good, steps=steps, step=0, sizes=[],
+               refused=0, asks=0, ask_seen=[], big_args=big_args, file=file or (lambda i: "prose.txt"))
+    lc._CTX_LEARNED.clear(); lc._TOK_FACTOR = 1.0; _lcp._CTX_CACHE.clear()
+    c = lc.Config(cwd=FIX, approval="auto", provider="llamacpp")
+    c.provider_settings["llamacpp"] = {"host": f"http://127.0.0.1:{_csrv.server_port}", "model": "m"}
+    c.max_iterations = 0
+    c.compact_min_interval = 0
+    for k, v in kw.items():
+        setattr(c, k, v)
+    _lcp.setup(lc.provider_api(), c)
+    lc._providers["llamacpp"] = _lcp.PROVIDER
+    a = lc.Agent(c); a.client = _lcp.LlamaCppClient(c)
+    chat, a.sends, a.asks = a.client.chat, [], []
+    def _chat(msgs, tools, **k):
+        (a.asks if getattr(a, "_in_compact_turn", False) else a.sends).append([dict(m) for m in msgs])
+        return chat(msgs, tools, **k)
+    a.client.chat = _chat
+    if before:
+        before(a)
+    buf = _cio.StringIO()
+    with _cl.redirect_stdout(buf):
+        a.run_turn(prompt)
+    fin = any(m.get("role") == "assistant" and m.get("content") == "ALL-DONE" for m in a.messages)
+    return a, fin, buf.getvalue(), dict(_CL)
+
+
+_a, _fin, _o, _r = _ctx_run(compact_at=0.95, compact_soft=0.76)
+_info = f"max {max(_r['sizes'])} refused {_r['refused']} compactions {_a.compactions} steps {_r['step']}"
+check("[ctx] 0.95: a 40-step run finishes, nothing refused", _fin and not _r["refused"] and _r["step"] == 40, _info)
+check("[ctx] 0.95: compacted mid-run before the reply reserve was used up",
+      _a.compactions >= 1 and max(_r["sizes"]) < 32768 * 0.93, _info)
+check("[ctx] the first ask is still in front of the model when it summarizes", _r["ask_seen"] and all(_r["ask_seen"]))
+_a, _fin, _o, _r2 = _ctx_run(compact_at=0.6, compact_soft=0.48)
+_info = f"max {max(_r2['sizes'])} compactions {_a.compactions}"
+check("[ctx] mid-run compaction follows a lower compact_at",
+      _fin and max(_r2["sizes"]) < 32768 * 0.72 and _a.compactions >= 2, _info)
+_a, _fin, _o, _r = _ctx_run(auto_compact=False)
+_info = f"max {max(_r['sizes'])} refused {_r['refused']} compactions {_a.compactions}"
+check("[ctx] auto_compact off: old results are trimmed and the run still finishes",
+      _fin and not _r["refused"] and _a.compactions == 0, _info)
+_a, _fin, _o, _r = _ctx_run(steps=16, compact_at=0.95, compact_soft=0.76,
+                            file=lambda i: "digits.txt" if i >= 9 else "prose.txt")
+_info = f"max {max(_r['sizes'])} refused {_r['refused']} compactions {_a.compactions}"
+check("[ctx] text far denser than estimated: refused, trimmed, retried, finished",
+      _fin and 1 <= _r["refused"] <= 2 and "too long for the model (" in _o, _info)
+_a, _fin, _o, _r = _ctx_run(says=32768, real=22000, compact_at=0.95, compact_soft=0.76)
+_info = f"max {max(_r['sizes'])} refused {_r['refused']} window {_a.cfg.ctx_window()}"
+check("[ctx] real limit smaller than advertised: learned from the first refusal",
+      _fin and _r["refused"] == 1 and _a.cfg.ctx_window() == 22000, _info)
+_a, _fin, _o, _r = _ctx_run(real=100)
+check("[ctx] nothing can fit: one retry, a clear message, stop (same for the compaction after it)",
+      not _fin and len(_r["sizes"]) <= 4 and "still too long for the model after trimming" in _o,
+      f"{len(_r['sizes'])} sends")
+_a, _fin, _o, _r = _ctx_run(good=False, compact_at=0.95, compact_soft=0.76)
+_info = f"asks {_r['asks']} refused {_r['refused']} max {max(_r['sizes'])}"
+check("[ctx] a model that can't summarize: tried once mid-run, run still finishes",
+      _fin and not _r["refused"] and _o.count("compaction failed; carrying on") == 1, _info)
+_a, _fin, _o, _r = _ctx_run(compact_at=0.05, compact_soft=0.04)
+check("[ctx] compact_at below the fixed prompt: no compaction loop",
+      _fin and _o.count("not compacting again in this run") == 1, f"compactions {_a.compactions}")
+for _t, _w in ((
+        "API 400: {\"message\":\"prompt is too long: 210,000 tokens > 200,000 maximum\"}", (210000, 200000)),
+        ("This model's maximum context length is 128000 tokens. However, you requested 130500 tokens "
+         "(120500 in the messages, 10000 in the completion).", (120500, 128000)),
+        ("The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).", (1050000, 1048576)),
+        ("maximum context length is 200000 tokens. However, you requested about 201000 tokens "
+         "(19000 of text input, 2000 of tool input, 180000 in the output)", None),
+        ("maximum context length is 32768 tokens. However, you requested 33000 tokens "
+         "(1000 in the messages, 32000 in the completion)", None),
+        ("code: context_length_exceeded", (None, None)),
+        ("429: Request too large: tokens per min (TPM): Limit 30000, Requested 40000", None),
+        ("API 500: boom", None)):
+    check(f"[ctx] error text: {_t[:44]}", lc._ctx_overflow(RuntimeError(_t)) == _w, str(lc._ctx_overflow(_t)))
+
+
+def _lost(a):
+    """Sends that carried neither the request nor the summary."""
+    return sum(1 for m in a.sends if not any(
+        "FIRST-ASK" in str(x.get("content")) or x.get("cache_boundary") for x in m))
+
+
+for _kw in ({}, {"compact_at": 0.3, "compact_soft": 0.24}, {"window_tokens": 12000}):
+    _a, _fin, _o, _r = _ctx_run(compact_min_interval=60, **_kw)
+    check(f"[ctx] every send has the request or the summary {_kw}",
+          _fin and not _lost(_a) and not _r["refused"] and _a.compactions >= (0 if "window_tokens" in _kw else 1),
+          f"lost {_lost(_a)}/{len(_a.sends)} compactions {_a.compactions} refused {_r['refused']}")
+
+
+def _fill(a, n=10):
+    for k in range(n):
+        a.messages += [{"role": "user", "content": f"old {k}"},
+                       {"role": "assistant", "content": "some old words " * 350}]
+
+
+_a, _fin, _o, _r = _ctx_run(steps=2, prompt="FIRST-ASK " + "please do it " * 4600 + "LAST-WORD", before=_fill)
+check("[ctx] a big new prompt is never summarized away",
+      _a.compactions >= 1 and any("LAST-WORD" in str(m.get("content")) for m in _a.sends[0])
+      and any("LAST-WORD" in str(m.get("content")) for m in _a.messages), f"compactions {_a.compactions}")
+
+
+def _swallow_c(a):
+    run = a._run_one_call
+    def one(call):
+        run(call)
+        a._abort = True                  # a tool that ate the ^C exception
+    a._run_one_call = one
+    a._ctx_zone = lambda: ("hard", 30000, 32768) if len(a.messages) > 3 else ("ok", 1, 32768)
+
+
+_a, _fin, _o, _r = _ctx_run(steps=5, before=_swallow_c)
+check("[ctx] ^C eaten by a tool still stops, with no compaction",
+      _r["step"] == 1 and not _a.compactions, f"steps {_r['step']} compactions {_a.compactions}")
+_hooked = []
+def _hook(a):
+    a._pre_iter_hook = lambda: _hooked.append(getattr(a, "_in_compact_turn", False))
+_a, _fin, _o, _r = _ctx_run(before=_hook)
+check("[ctx] a worker's messages aren't drained into the summary turn",
+      _a.compactions >= 1 and _hooked and not any(_hooked))
+check("[ctx] mid-run compactions are counted apart (worker reports)",
+      getattr(_a, "midrun_compactions", 0) >= 1)
+lc._TOK_FACTOR = 1.0
+lc.calibrate_tokens(1000, 2900)
+check("[ctx] one odd sample moves the estimate at most 1.5x", lc._TOK_FACTOR == 1.5, str(lc._TOK_FACTOR))
+lc.calibrate_tokens(1000, 2900, sure=True)
+check("[ctx] a refusal moves it all the way", lc._TOK_FACTOR == 2.9, str(lc._TOK_FACTOR))
+
+
+def _img(a):
+    a.messages.append({"role": "user", "content": "look", "image_path": "/nonexistent.png"})
+    a.messages.append({"role": "assistant", "content": "ok"})
+
+
+_a, _fin, _o, _r = _ctx_run(steps=1, cpt=1.5, before=_img)
+check("[ctx] sends with images don't calibrate", lc._TOK_FACTOR == 1.0, str(lc._TOK_FACTOR))
+_a, _fin, _o, _r = _ctx_run(says=32768, real=22000)
+_c = _a.cfg
+_w1 = _c.ctx_window()
+_h = _c.provider_settings["llamacpp"]["host"]
+_c.provider_settings["llamacpp"]["host"] = _h.replace("127.0.0.1", "localhost"); _w2 = _c.ctx_window()
+_c.provider_settings["llamacpp"]["host"] = _h
+_c._ctx_window_reported = lambda: 131072
+check("[ctx] a learned window is per host and dropped when the server reports another",
+      (_w1, _w2, _c.ctx_window()) == (22000, 32768, 131072) and not lc._CTX_LEARNED, f"{_w1} {_w2}")
+_c._ctx_window_reported = lambda: 4096
+_c.compact_at = 0.9
+check("[ctx] 4k window: compacts where trimming starts", _c.hard_at() == 0.75, str(_c.hard_at()))
+
+
+def _drop_retry(a):
+    chat, n = a.client.chat, [0]
+    def c(msgs, tools, **k):
+        n[0] += 1
+        if n[0] == 1:
+            raise RuntimeError("request (40000 tokens) exceeds the available context size (32768 tokens)")
+        if n[0] == 2:
+            raise ConnectionError("gone")
+        return chat(msgs, tools, **k)
+    a.client.chat = c
+    a._recover_and_should_retry = lambda e: isinstance(e, ConnectionError)
+
+
+_a, _fin, _o, _r = _ctx_run(steps=1, before=_drop_retry)
+check("[ctx] connection lost on the trimmed retry: recovers", _fin, _o[-200:])
+_a, _fin, _o, _r = _ctx_run(steps=30, big_args=True)
+check("[ctx] big write_file calls: each summary request carries the work, not just the question",
+      _fin and _a.compactions >= 2 and not _lost(_a) and not _r["refused"]
+      and all(sum(1 for m in q if m.get("tool_calls")) >= 3 for q in _a.asks),
+      f"compactions {_a.compactions} calls {[sum(1 for m in q if m.get('tool_calls')) for q in _a.asks]}")
+
+
+def _inject(a):
+    n = [0]
+    def hook():
+        n[0] += 1
+        if n[0] == 20:
+            a.messages.append({"role": "user", "content": "INJECTED also do this"})
+    a._pre_iter_hook = hook
+
+
+for _kw in ({"auto_compact": False}, {"good": False}, {}):
+    _a, _fin, _o, _r = _ctx_run(before=_inject, **_kw)
+    check(f"[ctx] a mid-run inject doesn't push the request out {_kw}",
+          _fin and not _lost(_a) and any("INJECTED" in str(m.get("content")) for m in _a.sends[19]),
+          f"lost {_lost(_a)}/{len(_a.sends)}")
+
+
+def _big_turn(a):
+    a.messages.append({"role": "user", "content": "EARLIER"})
+    for k in range(30):
+        a.messages += [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"p{k}", "function": {"name": "write_file", "arguments": {"path": "x", "content": "words " * 800}}}]},
+            {"role": "tool", "tool_name": "write_file", "tool_call_id": f"p{k}", "content": "ok"}]
+    a.messages.append({"role": "assistant", "content": "done"})
+
+
+_a, _fin, _o, _r = _ctx_run(steps=0, cpt=4.2, auto_compact=False, before=_big_turn)
+_t = json.dumps(_a.sends[0])
+check("[ctx] new prompt after an oversized turn: both are sent", "FIRST-ASK" in _t and "EARLIER" in _t and not _r["refused"])
+
+
+def _steps_in(msgs):
+    return sum(1 for m in msgs if m.get("tool_calls"))
+
+
+def _compact_now(a):
+    a.asks.clear()
+    with _cl.redirect_stdout(_cio.StringIO()):
+        a.compact()
+    return [_steps_in(q) for q in a.asks]
+
+
+# The same big turn, but what's left of it after a mid-run compaction.
+_a, _fin, _o, _r = _ctx_run(steps=0, cpt=4.2, auto_compact=False)
+_a.messages = _a.messages[:1]
+_big_turn(_a)
+_a.messages[1:2] = [{"role": "user", "content": lc.COMPACT_MARK + " SUMMARY-SO-FAR", "cache_boundary": True},
+                    {"role": "user", "content": lc.MIDRUN_NOTE}]
+_n = _compact_now(_a)
+check("[ctx] /compact after a run that compacted mid-run: the summary request has the work",
+      _n and min(_n) >= 3, str(_n))
+
+
+def _big_then_short(a):
+    _big_turn(a)
+    for k in range(3):
+        a.messages += [{"role": "user", "content": f"short {k}"}, {"role": "assistant", "content": "ok"}]
+
+
+_a, _fin, _o, _r = _ctx_run(steps=0, cpt=4.2, auto_compact=False, before=_big_then_short)
+_n = _compact_now(_a)
+check("[ctx] big turn, short follow-ups, /compact: the summary request has the work",
+      _n and min(_n) >= 3, str(_n))
+
+
+def _stopped_then_chat(a):
+    _big_turn(a)
+    a.messages.pop()                       # ^C right after a tool result
+    for k in "BC":
+        a.messages += [{"role": "user", "content": f"PROMPT-{k}"}, {"role": "assistant", "content": "ok"}]
+
+
+_a, _fin, _o, _r = _ctx_run(steps=0, cpt=4.2, auto_compact=False, before=_stopped_then_chat)
+_t = json.dumps(_a.sends[0])
+check("[ctx] prompts typed after a ^C'd big run are still sent",
+      "PROMPT-B" in _t and "PROMPT-C" in _t and "FIRST-ASK" in _t and not _r["refused"])
+
+_a, _fin, _o, _r = _ctx_run(steps=3, cpt=4.2, big_args=True, auto_compact=False, before=_big_turn)
+_n = [_steps_in(q) - k for k, q in enumerate(_a.sends)]
+check("[ctx] 'continue' after a big turn: its steps stay in every request, not just the first",
+      _fin and len(_n) == 4 and min(_n) >= 3 and not _r["refused"], str(_n))
+
+
+def _imgs(a):
+    chat = a.client.chat
+    a.seen = []
+    for k in range(6):
+        a.messages += [{"role": "user", "content": f"pic {k}", "image_path": "/nonexistent.png"},
+                       {"role": "assistant", "content": "ok"}]
+    def c(msgs, tools, **k):
+        a.seen.append(sum(1 for m in msgs if m.get("image_path")))
+        if a.seen[-1] > 1:
+            raise RuntimeError("request (40000 tokens) exceeds the available context size (32768 tokens)")
+        return chat(msgs, tools, **k)
+    a.client.chat = c
+
+
+_a, _fin, _o, _r = _ctx_run(steps=0, before=_imgs)
+check("[ctx] too many images: the retry leaves the old ones out", _fin and _a.seen[:2] == [6, 1], str(_a.seen))
+
+
+def _ctrlc(a):
+    def boom(*x, **k):
+        a._abort = True
+        raise lc._TurnAbort()
+    a._finish_compact = boom
+
+
+_a, _fin, _o, _r = _ctx_run(before=_ctrlc)
+check("[ctx] ^C just after the summary: history is left as it was",
+      not _a.compactions and not any(lc.COMPACT_MARK in str(m.get("content")) for m in _a.messages)
+      and not any(str(m.get("content")).startswith("[trimmed") for m in _a.messages))
+_csrv.shutdown()
+
 srv.shutdown()
 shutil.rmtree(FIX, ignore_errors=True)
 print("\n" + ("ALL PASS" if ok else "SOME FAILED"))

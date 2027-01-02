@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2259   Lean-tools (plugin tools: discovery, manager)
-  L2662   MCP client (connection, manager, OAuth, discovery)
-  L3116   Providers (backend plugin registry)
-  L3394   Interactive pickers + menus (raw-mode UI engine)
-  L3769   Terminal styling (colors, formatting helpers)
-  L4067   Streaming + markdown render (model output)
-  L4863   Composer (pinned input line, editor, stdin)
-  L5879   Token accounting (calibrated context meter)
-  L6134   Config (dataclass, field registry, load/save)
-  L10419  Tool execution + text tool-call parsing
-  L11046  Remote workspace (executor client, /connect)
-  L13440  Context meter
-  L13535  Agent (turn loop, context mgmt, tool dispatch)
-  L21806  Slash-command handlers + dispatch table
-  L21951  REPL (interactive loop, session resume)
-  L22455  Worker agent (headless --agent-run)
-  L23404  Entry (CLI arg parsing, main)
+  L2265   Lean-tools (plugin tools: discovery, manager)
+  L2668   MCP client (connection, manager, OAuth, discovery)
+  L3122   Providers (backend plugin registry)
+  L3400   Interactive pickers + menus (raw-mode UI engine)
+  L3775   Terminal styling (colors, formatting helpers)
+  L4073   Streaming + markdown render (model output)
+  L4869   Composer (pinned input line, editor, stdin)
+  L5885   Token accounting (calibrated context meter)
+  L6204   Config (dataclass, field registry, load/save)
+  L10514  Tool execution + text tool-call parsing
+  L11141  Remote workspace (executor client, /connect)
+  L13535  Context meter
+  L13634  Agent (turn loop, context mgmt, tool dispatch)
+  L22114  Slash-command handlers + dispatch table
+  L22259  REPL (interactive loop, session resume)
+  L22763  Worker agent (headless --agent-run)
+  L23715  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.154"
+__version__ = "0.10.155"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,12 @@ __version__ = "0.10.154"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.155": [
+        "fix: long runs no longer grow past the model's context window (trimmed sends were throwing the token estimate off)",
+        "new: compact_at is checked before every request, so a long run compacts partway and carries on with the same job",
+        "new: when a server says the prompt is too long, lean-coder trims it to the server's own numbers and retries once",
+        "  compact_at above 0.85 acts at 0.85: the last 15% of the window is kept free for the reply",
+    ],
     "0.10.154": [
         "fix: the background-task limit counts only this window's own tasks (not other windows' or workers), and the error lists what is running",
     ],
@@ -5892,17 +5898,74 @@ def set_tok_factor(f) -> None:
         _dbg_swallow()
 
 
-def calibrate_tokens(raw_estimate: int, actual: int) -> None:
-    """Nudge the calibration factor toward actual/raw_estimate for the same history.
-    EMA-smoothed (slow, so a single cached/sliced turn can't swing it) and clamped.
-    Called with the provider's real prompt count (incl. cache) vs our raw estimate of
-    what was sent. No-op on a degenerate input."""
+def calibrate_tokens(raw_estimate: int, actual: int, sure: bool = False) -> None:
+    """Move the calibration factor toward actual/raw_estimate. Both must describe the SAME
+    send: the provider's real prompt count (incl. cache) vs our raw estimate of what went
+    out after windowing. (Estimating the full history instead made the factor sink on every
+    trimmed send, which let the next one grow past the window.) Up at once, since running
+    low overflows the model; down slowly. One sample raises it at most 1.5x unless `sure`
+    (the server refused the prompt). Clamped. No-op on a degenerate input."""
     global _TOK_FACTOR
     if raw_estimate <= 0 or actual <= 0:
         return
     observed = actual / raw_estimate
     observed = max(_TOK_FACTOR_MIN, min(_TOK_FACTOR_MAX, observed))
-    _TOK_FACTOR = round(0.7 * _TOK_FACTOR + 0.3 * observed, 4)
+    if not sure:
+        observed = min(observed, _TOK_FACTOR * 1.5)
+    _TOK_FACTOR = round(observed if observed > _TOK_FACTOR
+                        else 0.7 * _TOK_FACTOR + 0.3 * observed, 4)
+
+
+# Windows learned from a "too long" error that named a smaller limit than we believed.
+_CTX_LEARNED = {}            # Config._ctx_key() -> (limit, the window reported at the time)
+
+_OVERFLOW_RE = re.compile(
+    r"exceed_context_size|exceeds? the available context size|context_length_exceeded"
+    r"|maximum context length|prompt is too long|input is too long"
+    r"|exceeds the maximum number of tokens|exceeds? (?:the |this )?(?:model'?s )?context window"
+    r"|context too large for", re.I)
+_OVERFLOW_PAIRS = (          # (tokens we sent, the limit)
+    r"\((\d+) tokens\) exceeds the available context size \((\d+)",
+    r"(\d+) tokens > (\d+)",
+    r"token count \(?(\d+)\)? exceeds the maximum number of tokens allowed \(?(\d+)",
+    r"(\d+) of (\d+) tokens used")
+
+
+def _ctx_overflow(err):
+    """(tokens_sent, limit) when `err` says the prompt didn't fit the model's window, either
+    None if the error doesn't say; None when it is some other error."""
+    text = str(err)
+    if not _OVERFLOW_RE.search(text):
+        return None
+    text = re.sub(r"(?<=\d),(?=\d{3})", "", text)
+    for pat in _OVERFLOW_PAIRS:
+        m = re.search(pat, text, re.I)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    lim = re.search(r"maximum context length (?:is|of) (\d+)", text, re.I)
+    sent = (re.search(r"(\d+) in the messages", text, re.I)
+            or re.search(r"resulted in (\d+)", text, re.I)
+            or re.search(r"at least (\d+) input", text, re.I)
+            or re.search(r"requested (?:about )?(\d+)", text, re.I))
+    n, limit = (int(sent.group(1)) if sent else None), (int(lim.group(1)) if lim else None)
+    out = re.search(r"(\d+) (?:tokens )?(?:in|for) the (?:output|completion)", text, re.I)
+    if n and out and "requested" in sent.group(0).lower():
+        n -= int(out.group(1))               # "requested" counts the reply too
+    if n and limit and out and n <= limit * (1 - Agent._AUTO_WINDOW_RESERVE_FRAC):
+        return None                          # the prompt fits: the reply asked for is too big
+    return n, limit
+
+
+def _drop_old_images(msgs):
+    """Copy of `msgs` with every attached image but the newest left out."""
+    old = [i for i, m in enumerate(msgs) if m.get("image_path")][:-1]
+    return [{**{k: v for k, v in m.items() if k != "image_path"},
+             "content": str(m.get("content") or "") + "\n[image left out to fit the context window]"}
+            if i in old else m for i, m in enumerate(msgs)]
+
+
+def _has_image(m) -> bool:
+    return bool(m.get("image_path") or m.get("images") or isinstance(m.get("content"), list))
 
 
 def est_tokens(text: str) -> int:
@@ -5970,28 +6033,32 @@ def _raw_messages_tokens(messages, tools) -> int:
     cmsgs, cmlen, ctools, ctlen, cost = _MSG_TOK_CACHE
     if cmsgs is messages and cmlen == mlen and ctools is tools and ctlen == tlen:
         return cost
-    total = 0
-    for m in messages:
-        c = m.get("content")
-        # content is normally a string, but can be a block LIST (image parts) or, from
-        # a loaded/synthesised history, a non-string. Size a string by chars; anything
-        # else by its JSON length - so len() never crashes on an int and a list of
-        # blocks isn't mis-measured as its element COUNT (2) instead of its size.
-        if isinstance(c, str):
-            clen = len(c)
-        elif c is None:
-            clen = 0
-        else:
-            try:
-                clen = len(json.dumps(c))
-            except (TypeError, ValueError):
-                clen = len(str(c))
-        total += (clen + 3) // 4
-        total += _PER_MSG_OVERHEAD
-        for tc in m.get("tool_calls", []) or []:
-            total += (len(json.dumps(tc.get("function", {}))) + 3) // 4
-    total += _tools_tokens(tools)
+    total = sum(_raw_message_tokens(m) for m in messages) + _tools_tokens(tools)
     _MSG_TOK_CACHE = (messages, mlen, tools, tlen, total)
+    return total
+
+
+def _raw_message_tokens(m) -> int:
+    """One message's share of _raw_messages_tokens (uncached)."""
+    total = 0
+    c = m.get("content")
+    # content is normally a string, but can be a block LIST (image parts) or, from
+    # a loaded/synthesised history, a non-string. Size a string by chars; anything
+    # else by its JSON length - so len() never crashes on an int and a list of
+    # blocks isn't mis-measured as its element COUNT (2) instead of its size.
+    if isinstance(c, str):
+        clen = len(c)
+    elif c is None:
+        clen = 0
+    else:
+        try:
+            clen = len(json.dumps(c))
+        except (TypeError, ValueError):
+            clen = len(str(c))
+    total += (clen + 3) // 4
+    total += _PER_MSG_OVERHEAD
+    for tc in m.get("tool_calls", []) or []:
+        total += (len(json.dumps(tc.get("function", {}))) + 3) // 4
     return total
 
 
@@ -6008,6 +6075,9 @@ def _stub_tool_msgs(msgs, keep=None):
             for i, m in enumerate(msgs)]
 
 
+MIDRUN_NOTE = ("[lean-coder: the context was compacted in the middle of this run. Nobody has "
+               "replied; carry on with the same job from where you were, without redoing "
+               "finished steps.]")
 TRUNC_NOTE = ("[lean-coder: your previous reply hit the output-token limit and was cut "
               "off. Any tool call that was still being written was dropped and NOT run. "
               "Continue from where you stopped, splitting large writes/edits into smaller "
@@ -6302,7 +6372,7 @@ class Config:
                                      # compact_soft_ratio) recomputes soft = compact_at * ratio.
                                      # Set it explicitly only to decouple the two (advanced).
     compact_at: float = 0.90         # THE user lever: fill fraction at which a compaction is
-                                     # forced at a clean boundary (respects the min-interval loop
+                                     # forced, mid-run if need be (respects the min-interval loop
                                      # guard). 0.90 gives the summarizing turn headroom before the
                                      # window backstop beheads the prefix. Moving this slides the
                                      # soft zone with it (soft = compact_at * compact_soft_ratio).
@@ -6516,6 +6586,19 @@ class Config:
         return self.provider_settings.get(self.provider, {}).get("model") or self.model
 
     def ctx_window(self) -> int:
+        """The active model's window, or a smaller one its server told us about."""
+        n = self._ctx_window_reported()
+        cap, was = _CTX_LEARNED.get(self._ctx_key(), (0, 0)) if _CTX_LEARNED else (0, 0)
+        if cap and was != n:                 # server restarted or reconfigured: believe it
+            _CTX_LEARNED.pop(self._ctx_key(), None)
+            return n
+        return min(n, cap) if cap and n else n
+
+    def _ctx_key(self):
+        host = self.provider_settings.get(self.provider, {}).get("host")
+        return self.provider, str(host or getattr(self, "host", "")), self.active_model()
+
+    def _ctx_window_reported(self) -> int:
         # Prefer the provider's LIVE context_window() hook so the window can't go
         # stale after a models-cache refresh or a code/cap change (the stored num_ctx
         # is only a snapshot taken at activation). Fall back to the stored value
@@ -6556,6 +6639,18 @@ class Config:
             "hard":      pick("hard",      "compact_at",              self.compact_at),
             "autostart": pick("autostart", "autostart_after_compact", self.autostart_after_compact),
         }
+
+    def hard_at(self) -> float:
+        """The fill fraction that forces a compaction: compact_at, or the point where the
+        reply reserve starts if that comes first. Past it sends get trimmed to fit, so a
+        higher compact_at would only mean losing history instead of summarizing it."""
+        hard = self.compact_for()["hard"]
+        if getattr(self, "window_tokens", "auto") in (0, "0", "off"):
+            return hard                       # backstop switched off: the setting alone
+        ctx = self.ctx_window() or 0
+        # The fixed part is the bigger share under 6.8k; at or below it nothing is trimmed.
+        floor = Agent._AUTO_WINDOW_RESERVE / ctx if ctx > Agent._AUTO_WINDOW_RESERVE else 0
+        return min(hard, 1 - min(0.5, max(Agent._AUTO_WINDOW_RESERVE_FRAC, floor)))
 
     def set_active_model(self, name, picked=True):
         """Set the active backend's model (provider_settings[provider]["model"]).
@@ -13479,6 +13574,10 @@ class ContextMeter:
             # trust the estimate - it reflects what we TRIED to send, so emergency still
             # trips and the fallback strip runs. (Caching legitimately makes reported >
             # est via cr/cw; that direction we keep as-is.)
+            # The reported count is from the last send: add what has been appended since.
+            if getattr(a, "_meter_msgs", None) is a.messages:
+                reported += int(sum(_raw_message_tokens(m) for m in
+                                    a.messages[a._meter_len:]) * _TOK_FACTOR)
             return max(reported, est)
         return est
 
@@ -13486,7 +13585,7 @@ class ContextMeter:
         """Context-budget zone for self-managing compaction. Returns (zone, used,
         limit), zone in 'ok' | 'soft' | 'hard' | 'emergency' by fraction of window:
           >= compact_emergency -> 'emergency' (compact NOW, bypass boundary + guard)
-          >= hard (per-model)   -> 'hard'      (force at a clean boundary, respect guard)
+          >= hard_at()          -> 'hard'      (force before the next send, respect guard)
           >= soft (per-model)   -> 'soft'      (nudge the model to compact at a break)
           else                  -> 'ok'.
         Used only when cfg.auto_compact (per-model) is on."""
@@ -13496,7 +13595,7 @@ class ContextMeter:
         c     = self.cfg.compact_for()        # per-model soft/hard/auto/autostart
         if frac >= self.cfg.compact_emergency:
             return ("emergency", used, limit)
-        if frac >= c["hard"]:
+        if frac >= self.cfg.hard_at():
             return ("hard", used, limit)
         if frac >= c["soft"]:
             return ("soft", used, limit)
@@ -13888,7 +13987,7 @@ class CompactionTail:
         bigger fraction kept when there's little room and a hard absolute cap so a huge window
         never hoards raw tail the summary already distilled. Pure-ish (reads cfg + meter)."""
         window     = self.cfg.ctx_window() or 0
-        compact_at = self.cfg.compact_for().get("hard", self.cfg.compact_at)
+        compact_at = self.cfg.hard_at()
         # compact_at is the TRIGGER; here it only serves as the ceiling the kept tail must
         # stay under (never refill to the line that fires the next compaction). A one-off
         # `/compact <k>` puts k - the FINAL size wanted - in that slot and fills to it
@@ -15155,11 +15254,17 @@ class Agent:
     _AUTO_WINDOW_RESERVE = 1024
     _AUTO_WINDOW_RESERVE_FRAC = 0.15
 
+    def _reply_reserve(self, ctx) -> int:
+        return max(self._AUTO_WINDOW_RESERVE, int(ctx * self._AUTO_WINDOW_RESERVE_FRAC))
+
     def _resolve_window_tokens(self) -> int:
         """The numeric per-send token budget from cfg.window_tokens: a positive int is used
         as-is (hard cap); 'auto' -> detected ctx_window minus a reply reserve (the overflow
         backstop); 0 / off / anything else -> 0 (windowing off). Best-effort: never raises."""
         cfg = getattr(self, "cfg", None)
+        forced = getattr(self, "_send_budget", 0)
+        if forced:                               # retrying a send the server refused
+            return forced
         raw = getattr(cfg, "window_tokens", 0)
         if isinstance(raw, str):
             if raw.strip().lower() != "auto":
@@ -15170,8 +15275,7 @@ class Agent:
                 return 0
             if ctx <= 0:
                 return 0
-            reserve = max(self._AUTO_WINDOW_RESERVE, int(ctx * self._AUTO_WINDOW_RESERVE_FRAC))
-            return max(0, ctx - reserve)
+            return max(0, ctx - self._reply_reserve(ctx))
         try:
             return max(0, int(raw))
         except (TypeError, ValueError):
@@ -15185,7 +15289,8 @@ class Agent:
         _with_plan_reminder appends AFTER this (so the real send never blows past budget).
         The conversation tail is then grown one WHOLE turn at a time (each user boundary)
         from newest back until the next older turn wouldn't fit, cut at that user boundary
-        so a tool result is never orphaned. Non-destructive. Returns `msgs` unchanged when
+        so a tool result is never orphaned. Room left over goes to a cut-down copy of the
+        next older turn (_shrink_turn). Non-destructive. Returns `msgs` unchanged when
         it already fits, or when even the last turn alone can't fit (we never send an empty
         or orphaned slice - overflow is then the model/provider's own truncation to handle,
         exactly as with no window)."""
@@ -15204,39 +15309,95 @@ class Agent:
             # something coherent (provider truncates if it must) rather than an empty body.
             start = self._first_user_from(body, len(body) - 1)
             return (head + body[start:]) if start is not None else msgs
-        # Grow the tail newest-first, snapping each candidate start to a user boundary, and
-        # keep the largest slice that fits. Walk user boundaries from the end backwards.
-        best = None
-        for i in range(len(body) - 1, -1, -1):
-            if body[i].get("role") != "user":
-                continue
-            cand = body[i:]
-            if messages_tokens(cand, None) <= remaining:
-                best = i
-            else:
-                break                          # older turns only get bigger; stop
-        if best is None:
-            # Not even the last turn fits: stub its OLDEST tool results (on copies - stored
-            # history is untouched) until it does, keeping the newest whole. Never send over
-            # the window; the model sees '[trimmed ...]' and can re-read narrower.
-            start = self._first_user_from(body, len(body) - 1)
+        # A compaction summary stands in for everything before it: always sent. A user
+        # message that lands mid-run (our notes, an inject) or asks for the summary isn't a
+        # turn: cutting at one would lose the request being worked on, or the history.
+        pin = body[:1] if body[0].get("cache_boundary") else []
+        rest = body[len(pin):]
+        remaining -= self._est_msgs(pin)
+        starts = [i for i, m in enumerate(rest) if m.get("role") == "user"
+                  and not str(m.get("content") or "").startswith((MIDRUN_NOTE, TRUNC_NOTE))
+                  and (i == 0 or (rest[i - 1].get("role") == "assistant"
+                                  and not rest[i - 1].get("tool_calls")))]
+        compacting = getattr(self, "_in_compact_turn", False)
+        if compacting:
+            ask = self._compact_mark - 1 - len(head) - len(pin)
+            before = [i for i in starts if i < ask]
+            starts = before or ([0] if pin else starts)
+        if pin and (not starts or starts[0] > 0):
+            starts.insert(0, 0)
+        if not starts:
+            start = self._first_user_from(rest, len(rest) - 1)
             if start is None:
                 return msgs
-            turn = [dict(m) for m in body[start:]]
-            tools = [i for i, m in enumerate(turn) if m.get("role") == "tool"
-                     and not str(m.get("content") or "").startswith("[trimmed")]
-            for i in tools[:-1]:
-                if messages_tokens(turn, None) <= remaining:
-                    break
-                c = str(turn[i].get("content") or "")
-                turn[i]["content"] = (f"[trimmed {turn[i].get('tool_name', 'tool')} result - "
-                                      f"{len(c.splitlines())} lines; over the window, re-call narrower]")
-                turn[i].pop("image_path", None)
-                _invalidate_msg_tokens()       # same list, same length: re-measure
-            return head + turn
+            starts = [start]
+        # Grow the tail newest-first and keep the largest slice that fits.
+        best = None
+        for i in reversed(starts):
+            if self._est_msgs(rest[i:]) > remaining:
+                break                          # older turns only get bigger; stop
+            best = i
+        if best is None:
+            return head + pin + self._shrink_turn(rest[starts[-1]:], remaining)
         if best == 0:
-            return msgs                         # whole history fits -> unchanged
-        return head + body[best:]
+            return msgs
+        # Fill the room that's left with a cut-down copy of the turn before.
+        older = [i for i in starts if i < best]
+        if older:
+            room = remaining - self._est_msgs(rest[best:])
+            prev = self._shrink_turn(rest[older[-1]:best], room)
+            if self._est_msgs(prev) <= room:
+                return head + pin + prev + rest[best:]
+        return head + pin + rest[best:]
+
+    def _est_msgs(self, msgs) -> int:
+        return int(sum(map(_raw_message_tokens, msgs)) * _TOK_FACTOR)
+
+    def _shrink_turn(self, turn, room):
+        """A copy of one turn cut to about `room` tokens (stored history is untouched): stub
+        its oldest tool results, then drop its oldest steps, then cut the middle out of the
+        newest result. The model sees '[trimmed ...]' and can re-read narrower."""
+        turn = [dict(m) for m in turn]
+        size = self._est_msgs(turn)
+        tools = [i for i, m in enumerate(turn) if m.get("role") == "tool"
+                 and not str(m.get("content") or "").startswith("[trimmed")]
+        for i in tools[:-1]:
+            if len(str(turn[i].get("content") or "")) < 120 and not turn[i].get("image_path"):
+                continue                       # a stub would be no smaller
+            if size <= room:
+                return turn
+            was = self._est_msgs([turn[i]])
+            c = str(turn[i].get("content") or "")
+            turn[i]["content"] = (f"[trimmed {turn[i].get('tool_name', 'tool')} result - "
+                                  f"{len(c.splitlines())} lines; over the window, re-call narrower]")
+            turn[i].pop("image_path", None)
+            size += self._est_msgs([turn[i]]) - was
+        size = self._est_msgs(turn)
+        last = turn[tools[-1]] if tools else None
+        big = self._est_msgs([last]) if last else 0
+        # Steps start at an assistant message, so calls and results go together. The newest
+        # step stays, and up to half the room is left for the newest result.
+        steps = [i for i, m in enumerate(turn) if m.get("role") == "assistant"]
+        for lo, hi in zip(steps, steps[1:]):
+            if size <= room or size - big <= room // 2:
+                break
+            for i in range(lo, hi):
+                if turn[i].get("role") != "user" or str(turn[i].get("content") or "").startswith(
+                        (MIDRUN_NOTE, TRUNC_NOTE)):
+                    size -= self._est_msgs([turn[i]])
+                    if turn[i] is last:
+                        last, big = None, 0
+                    turn[i] = None
+        turn = [m for m in turn if m is not None]
+        over = size - room
+        if over > 0 and last is not None:
+            c = str(last.get("content") or "")
+            keep = max(200, len(c) - int(over * 4 / _TOK_FACTOR) - 200)
+            if keep < len(c):
+                last["content"] = (
+                    c[:keep // 2] + f"\n[... {len(c) - keep:,} characters cut to fit the "
+                    "context window; re-call narrower ...]\n" + c[-(keep // 2):])
+        return turn
 
     def _first_user_from(self, body, from_idx):
         """Index of the nearest user message at or before `from_idx` in `body` (so a slice
@@ -15302,6 +15463,7 @@ class Agent:
         _saved = (getattr(self, "_finish_called", False), getattr(self, "_hit_iteration_cap", False),
                   getattr(self, "_turn_iters", 0))
         self._in_compact_turn = True
+        prior_err, self._last_send_error = getattr(self, "_last_send_error", ""), ""
         try:
             for attempt in range(_COMPACT_MAX_TRIES):
                 if attempt > 0:
@@ -15313,10 +15475,12 @@ class Agent:
                 turn_text = self._compact_turn_text()
                 parsed = _parse_compact(turn_text)
                 missing = _compact_missing(parsed)
-                if not missing:
+                # Asking again only helps an incomplete answer, not ^C or a failed send.
+                if not missing or getattr(self, "_abort", False) or self._last_send_error:
                     break
         finally:
             self._in_compact_turn = False
+            self._last_send_error = self._last_send_error or prior_err
             self._finish_called, self._hit_iteration_cap, self._turn_iters = _saved
         return parsed, missing, attempt, turn_text
 
@@ -15417,8 +15581,12 @@ class Agent:
         while it runs, then the prior state (busy-aware take-over)."""
         _prev = dict(_LOCK_STATE)
         _lock_set_state("compact")
+        pre = [dict(m) for m in getattr(self, "messages", [])]
         try:
             return self._compact_body(zone=zone, deliberate=deliberate)
+        except BaseException:                # ^C between steps: no half-compacted history
+            self.messages = pre
+            raise
         finally:
             # From idle (manual /compact) stay 'compact' until the REPL's idle boundary
             # autosaves the result and only then reports idle (a waiter loads it whole).
@@ -15455,7 +15623,8 @@ class Agent:
         # Emergency keep is a fixed minimal backstop (fires AT overflow - no token math,
         # just get small NOW). Soft/hard/manual defer the keep to AFTER the summary exists
         # so we can budget against its ACTUAL size (see _keep_tail_by_budget below).
-        if zone == "emergency":
+        midrun = getattr(self, "_compacting_midrun", False)
+        if zone == "emergency" and not midrun:
             keep_from = self._keep_tail_turns(pre, COMPACT_EMERGENCY_KEEP)
             tail = pre[keep_from:] if keep_from is not None else []
             # Make room BEFORE asking for the summary: an overflowing history gets
@@ -15471,6 +15640,13 @@ class Agent:
         # re-solicit any missing one. This completeness retry (an incomplete ANSWER) is a
         # DIFFERENT layer from the send-level overload/429 recovery inside _loop.
         instr = read_prompt("compact") or COMPACT_INSTR
+        # The summarizing request must fit too, or the window backstop drops the oldest
+        # turns from it and the summary misses them: stub old tool results first.
+        room = self._resolve_window_tokens() - est_tokens(instr) - est_tokens(self._reminder_probe())
+        for keep in (TRIM_KEEP, 0):
+            if room <= 0 or messages_tokens(self.messages, self.tool_defs) <= room:
+                break
+            self.trim(keep)
         parsed, missing, attempt, _turn_text = self._solicit_compact(instr)
         block = parsed["compact"]
         if block and _compact_blank(block) and _real_turns(pre) >= 2:
@@ -15520,12 +15696,31 @@ class Agent:
         presized = tail is None
         if presized:
             tail = self._keep_tail_by_budget(pre, summary_prefix + block)
+            if midrun:
+                tail = self._restore_last_results(tail, pre, summary_prefix + block)
         # Consume the tolerant parse from the retry loop (NOT a second strict re-extract:
         # that would throw away plan/next salvaged from a degraded tier for exactly the
         # models the tolerant parser exists to rescue).
         return self._finish_compact(
             parsed, summary_prefix=summary_prefix,
             tail=tail, autostart=True, stamp_clock=not deliberate, presized=presized)
+
+    def _restore_last_results(self, tail, pre, summary_text):
+        """Mid-run the newest tool results haven't been acted on yet: put them back whole
+        where the kept tail has stubs, using at most half of the room left."""
+        tail = list(tail)
+        fixed = messages_tokens([{"role": "system", "content": self._system()},
+                                 {"role": "user", "content": summary_text}], self.tool_defs)
+        room = (int((self.cfg.ctx_window() or 0) * self.cfg.hard_at())
+                - fixed - messages_tokens(tail, None)) // 2
+        for k in range(1, min(len(tail), len(pre)) + 1):
+            if tail[-k].get("role") != "tool" or pre[-k].get("role") != "tool":
+                break
+            extra = int((_raw_message_tokens(pre[-k]) - _raw_message_tokens(tail[-k])) * _TOK_FACTOR)
+            if 0 < extra <= room:
+                tail[-k] = pre[-k]
+                room -= extra
+        return tail
 
     def compact(self, target=None):
         """Manual /compact - a deliberate compaction (doesn't arm the anti-thrash guard).
@@ -15847,7 +16042,7 @@ class Agent:
             return ""
         self._last_nudge_turn = self._turn_count
         pct = int(used / limit * 100) if limit else 0
-        hard_frac = self.cfg.compact_for()["hard"]
+        hard_frac = self.cfg.hard_at()
         hard = int(limit * hard_frac) if limit else 0
         hard_pct = int(hard_frac * 100)
         tmpl = read_prompt("compact_nudge") or COMPACT_NUDGE
@@ -16055,8 +16250,8 @@ class Agent:
         the model's queued self-prompt. The loop guard (compact_min_interval) caps a
         FORCED compaction to ~1/min so the autostart->turn->compact cycle can't spin; we
         also refuse to autostart if compaction didn't actually drop below hard."""
-        if not self.cfg.compact_for()["auto"]:
-            return
+        if not self.cfg.compact_for()["auto"] or getattr(self, "_abort", False):
+            return                           # off, or ^C: back to the prompt
         zone, used, limit = self._ctx_zone()
         elected = getattr(self, "_elected_compact", False)
         self._elected_compact = False        # consume it (fires at most once)
@@ -16115,6 +16310,68 @@ class Agent:
             f"summarized the session: ~{used:,} -> ~{after:,} tokens kept",
             f"{kind}; new cache boundary set on the summary")
         self._consume_autostart()
+
+    def _compact_before_send(self, i):
+        """_maybe_compact's trigger, checked before each request of a run, so a long run
+        can't fill the window before it ends. Afterwards the SAME run carries on. Off for
+        the rest of the run when it isn't helping (failed, still full, or refilled within 3
+        requests 3 times running); sends are still trimmed to fit the window."""
+        if getattr(self, "_abort", False):
+            return
+        if i == 1:
+            self._midrun = {"last": None, "streak": 0, "off": False}
+        st = getattr(self, "_midrun", None)
+        if st is None or st["off"] or not self.cfg.compact_for()["auto"]:
+            return
+        zone, used, limit = self._ctx_zone()
+        if zone not in ("hard", "emergency") or not self._compact_allowed(zone):
+            return
+        # Messages the model hasn't seen yet (the new prompt, an inject) are not history:
+        # hold them back and put them after the summary word for word.
+        n = len(self.messages)
+        while n and self.messages[n - 1].get("role") == "user" \
+                and not self.messages[n - 1].get("cache_boundary"):
+            n -= 1
+        held = self.messages[n:]
+        if not self._model_tool_support() or n < 4:
+            return
+        pct = int(used / limit * 100) if limit else 0
+        print(yellow(f"\n  {GLYPH['warn']} context {used:,}/{limit:,} ({pct}%) - compacting, "
+                     f"then carrying on with this run"))
+        changed = set(self.tools.changed_files)      # still this run's, for its end-of-turn line
+        self._compacting_midrun = True
+        del self.messages[n:]
+        try:
+            block = self.auto_compact(zone)
+            if block is not None:
+                self.midrun_compactions = getattr(self, "midrun_compactions", 0) + 1
+                if i > 1:
+                    step = self._autostart_pending
+                    self.messages.append({"role": "user", "content":
+                                          MIDRUN_NOTE + (f" Next step: {step}" if step else "")})
+        finally:
+            self.messages.extend(held)
+            self._autostart_pending = None
+            self._compacting_midrun = False
+            self.tools.changed_files.update(changed)
+        if self._abort:
+            return
+        if block is None:
+            st["off"] = True
+            print(yellow(f"  {GLYPH['warn']} compaction failed; carrying on with old tool "
+                         f"results trimmed to fit"))
+            return
+        self._elected_compact = False
+        print(self._compact_report(used, "mid-run"))
+        self._log_activity("compact", f"summarized mid-run: ~{used:,} -> ~{self._ctx_used():,} tokens",
+                           "the run continued from the summary")
+        st["streak"] = st["streak"] + 1 if st["last"] is not None and i - st["last"] <= 3 else 1
+        st["last"] = i
+        if self._ctx_zone()[0] in ("hard", "emergency") or st["streak"] >= 3:
+            st["off"] = True
+            print(yellow(f"  {GLYPH['warn']} context is still at the limit after compacting; not "
+                         f"compacting again in this run (raise compact_at, or use a model "
+                         f"with a larger window)"))
 
     def _consume_autostart(self):
         """Run the self-prompt a compaction queued (_autostart_pending), if any: print it
@@ -16179,6 +16436,10 @@ class Agent:
                 # stored history, and after the rolling cache breakpoint (never on it) so it
                 # stays uncached and a plan edit busts nothing. See _plan_reminder.
                 msgs = self._with_plan_reminder(msgs)
+                if getattr(self, "_send_budget", 0):     # refused as too long: images we
+                    msgs = _drop_old_images(msgs)        # can't size may be why
+                self._sent_raw = sum(map(_raw_message_tokens, msgs)) + _tools_tokens(self.tool_defs)
+                self._sent_images = any(map(_has_image, msgs))
                 return self.client.chat(
                     msgs, self.tool_defs, should_abort=lambda: self._abort)
             except Exception as e:
@@ -16322,7 +16583,7 @@ class Agent:
             # the worker sees an operator/parent mid-task message on its next think. Never
             # interrupts a running tool call; best-effort, never raises into the loop.
             _hook = getattr(self, "_pre_iter_hook", None)
-            if _hook:
+            if _hook and not getattr(self, "_in_compact_turn", False):   # its history is replaced
                 try:
                     _hook()
                 except Exception:
@@ -16341,6 +16602,10 @@ class Agent:
             # so a per-round stub pass is redundant. /trim (manual + emergency) + compact
             # cover the rest. auto_evict busted the cache mid-prefix every round for a
             # small win now that bodies are born-small.)
+            if not getattr(self, "_in_compact_turn", False):
+                self._compact_before_send(i)
+                if getattr(self, "_abort", False):       # ^C while compacting
+                    return
             sent = self._send_once()
             if sent is None:      # send failed even after recovery; end the turn
                 return
@@ -16352,14 +16617,18 @@ class Agent:
             if prompt_eval:
                 # Self-calibrate the estimator: compare the provider's REAL prompt count
                 # (incl. cache read/write, so it reflects the whole context) against our
-                # uncalibrated char estimate of the same send, and nudge the factor. This
+                # uncalibrated char estimate of what was SENT, and nudge the factor. This
                 # is what fixes the pre-first-turn / restore under-report going forward.
                 client = getattr(self, "client", None)
                 cr = getattr(client, "last_cache_read", 0) or 0
                 cw = getattr(client, "last_cache_write", 0) or 0
-                raw = _raw_messages_tokens(self.messages, self.tool_defs)
-                calibrate_tokens(raw, prompt_eval + cr + cw)
+                if not getattr(self, "_sent_images", False):    # our estimate can't size those
+                    calibrate_tokens(getattr(self, "_sent_raw", 0), prompt_eval + cr + cw)
+                if _CTX_LEARNED and prompt_eval + cr + cw > _CTX_LEARNED.get(
+                        self.cfg._ctx_key(), (float("inf"),))[0]:
+                    _CTX_LEARNED.pop(self.cfg._ctx_key(), None)       # it took more than that
                 self.last_prompt_tokens = prompt_eval
+                self._meter_msgs, self._meter_len = self.messages, len(self.messages)
                 self.session_in += prompt_eval
                 self.session_cache_read += cr
                 self.session_cache_write += cw
@@ -16450,7 +16719,7 @@ class Agent:
                 if last.get("role") == "tool" and isinstance(last.get("content"), str):
                     last["content"] += "\n\n" + TRUNC_NOTE
             self._cap_end_turn()   # training-capture: flush the turn record (no-op if off)
-            if self._finish_stop():
+            if self._abort or self._finish_stop():
                 return
         self._hit_iteration_cap = True    # stopped on the budget, not a natural finish
         print(yellow(f"\n{GLYPH['warn']} hit {cap}-iteration cap; stopping this turn. "
@@ -16466,6 +16735,40 @@ class Agent:
             return "agent-run: send failed: " + _redact(e)
         return str(e)
 
+    def _resend_smaller(self, sent, limit):
+        """The server refused the prompt as too long. Learn from its numbers, trim the send
+        to fit (stored history is untouched) and try once more. Same returns as _send_once."""
+        window = self.cfg.ctx_window() or 0
+        raw = getattr(self, "_sent_raw", 0)
+        if sent and raw and not getattr(self, "_sent_images", False):
+            calibrate_tokens(raw, max(sent, int(raw * _TOK_FACTOR)), sure=True)
+        if limit and window and limit < window:
+            _CTX_LEARNED[self.cfg._ctx_key()] = (limit, self.cfg._ctx_window_reported())
+        size = limit or window
+        budget = size - self._reply_reserve(size)
+        if not sent:                 # no count to learn from: our estimate ran low, so cut more
+            budget = min(budget, int(raw * _TOK_FACTOR * 0.7))
+        nums = f" ({sent:,} tokens, limit {limit:,})" if sent and limit else ""
+        print(yellow(f"\n{GLYPH['warn']} request was too long for the model{nums}; "
+                     f"trimming old tool results and retrying"))
+        self.last_prompt_tokens = None
+        self._send_budget = max(1, budget)
+        try:
+            try:
+                return self._chat_with_model_fallback()
+            except (ConnectionError, RuntimeError) as e:
+                if _ctx_overflow(e) or not self._recover_and_should_retry(e):
+                    raise
+                return self._chat_with_model_fallback()
+        except (ConnectionError, RuntimeError) as e:
+            msg = (f"still too long for the model after trimming{nums}. /compact or /clear, or "
+                   f"switch to a model with a larger window.") if _ctx_overflow(e) else self._send_err_line(e)
+            print(red(f"\n{msg}"))
+            self._last_send_error = msg
+            return None
+        finally:
+            self._send_budget = 0
+
     def _send_once(self):
         """One model send with ONE recovery attempt then a single retry. Returns
         (assistant, prompt_eval, aborted) on success, or None if the send failed even
@@ -16476,6 +16779,9 @@ class Agent:
         try:
             return self._chat_with_model_fallback()
         except (ConnectionError, RuntimeError) as e:
+            over = _ctx_overflow(e)
+            if over:
+                return self._resend_smaller(*over)
             if not self._recover_and_should_retry(e):
                 if str(e):
                     print(red(f"\n{self._send_err_line(e)}"))
@@ -21433,6 +21739,8 @@ def handle_compact_at_command(agent, cfg, arg):
         c = cfg.compact_for()
         print(bold(cyan("/compact_at")) + dim("  (the auto-compaction lever)"))
         print(f"  compact_at   {cfg.compact_at:.2f}   " + dim(f"({cfg.compact_at:.0%} of the window)"))
+        if cfg.hard_at() < c["hard"]:
+            print(dim(f"  acts at      {cfg.hard_at():.2f}   (the rest of the window is kept free for the reply)"))
         print(dim(f"  soft zone    {c['soft']:.2f}   (model may electively compact from here)"))
         print(dim(f"  emergency    {cfg.compact_emergency:.2f}"))
         print(dim("  other knobs: /set compact_soft*, compact_emergency, ..."))
@@ -23023,9 +23331,12 @@ def _run_agent_brief(args) -> int:
         # final retry is compacted too, record a specific reason (used when no reply text
         # survives) instead of an "unknown" one.
         for i in range(tries + 1):
-            before = getattr(agent, "compactions", 0)
+            # Mid-run ones don't count: the reply was written after them.
+            def count():
+                return getattr(agent, "compactions", 0) - getattr(agent, "midrun_compactions", 0)
+            before = count()
             agent.run_turn(prompt)
-            if getattr(agent, "compactions", 0) == before:
+            if count() == before:
                 return
             if i == tries:
                 agent._compaction_loss_reason = (
