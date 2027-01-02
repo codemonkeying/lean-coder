@@ -468,10 +468,20 @@ def _is_tool_result_msg(msg):
             and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in c))
 
 
+def _can_mark(msg):
+    """False when the message ends in a thinking block: the API 400s a cache_control there.
+    A refused or empty reply is saved as thinking only."""
+    c = msg.get("content")
+    return not (isinstance(c, list) and c and isinstance(c[-1], dict)
+                and c[-1].get("type") in ("thinking", "redacted_thinking"))
+
+
 def _mark_cache(msg):
     """Add cache_control breakpoint (1h TTL, session-scoped) to last content block."""
     cc = {"type": "ephemeral", "ttl": "1h"}
     content = msg.get("content")
+    if not _can_mark(msg):
+        return msg
     if isinstance(content, list) and content:
         last = dict(content[-1])
         last["cache_control"] = cc
@@ -798,6 +808,8 @@ class _ApiKeyClient:
         # the next request's copy, so mark the one before it and keep the notes uncached.
         _rb = len(cached_msgs) - 1 if (cached_msgs and _is_tool_result_msg(cached_msgs[-1])) \
             else len(cached_msgs) - 2
+        while _rb >= 0 and not _can_mark(cached_msgs[_rb]):
+            _rb -= 1
         if _rb >= 0:
             cached_msgs[_rb] = _mark_cache(cached_msgs[_rb])   # rolling recent breakpoint
         # 4th breakpoint: core tags the frozen post-compaction summary message with

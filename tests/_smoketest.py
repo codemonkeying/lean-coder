@@ -11642,6 +11642,32 @@ try:
 finally:
     _nr_go.set(); _nr_srv.shutdown(); _nr_srv.server_close()
 
+# A refused reply is saved as thinking only. The rolling cache marker must skip it (the
+# API 400s cache_control on a thinking block) and land on the message before it.
+_tc_mod = lc._load_lean_tool(Path(lc.__file__).parent / "providers" / "anthropic_api.py")
+_tc_cfg = lc.Config(provider="anthropic_api"); _tc_cfg.model = "m"
+_tc_mod.setup({**vars(lc), "CONFIG_DIR": Path(_tf_kp.mkdtemp())}, _tc_cfg)
+_tc_mod._api_key = lambda: "k"
+_tc_mod._ensure_models = lambda *a, **k: {}
+_tc_sent = []
+def _tc_open(req, *a, **k):
+    _tc_sent.append(json.loads(req.data)); raise RuntimeError("captured")
+_tc_mod._lc["open_tiered"] = _tc_open
+try:
+    with quiet():
+        _tc_mod._make_client(_tc_cfg).chat([
+            {"role": "user", "content": "one"},
+            {"role": "assistant", "content": "", "thinking_blocks": [
+                {"type": "thinking", "thinking": "", "signature": "s"}]},
+            {"role": "user", "content": "two"}], [], None)
+except Exception:
+    pass
+_tc_msgs = _tc_sent[0]["messages"] if _tc_sent else []
+_tc_marked = [(i, b.get("type")) for i, m in enumerate(_tc_msgs) if isinstance(m["content"], list)
+              for b in m["content"] if "cache_control" in b]
+check("anthropic_api: cache marker skips a thinking-only reply",
+      len(_tc_msgs) == 3 and _tc_marked == [(0, "text")], (_tc_marked, _tc_msgs))
+
 # regression: provider waits (_visible_wait) run while the Composer stands in
 # for sys.stdout; it used to lack isatty() and crashed the REPL mid-turn.
 check("composer: isatty() exists and is False", lc.Composer().isatty() is False)

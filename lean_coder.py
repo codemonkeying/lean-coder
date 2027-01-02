@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2228   Lean-tools (plugin tools: discovery, manager)
-  L2631   MCP client (connection, manager, OAuth, discovery)
-  L3085   Providers (backend plugin registry)
-  L3363   Interactive pickers + menus (raw-mode UI engine)
-  L3738   Terminal styling (colors, formatting helpers)
-  L4036   Streaming + markdown render (model output)
-  L4832   Composer (pinned input line, editor, stdin)
-  L5840   Token accounting (calibrated context meter)
-  L6095   Config (dataclass, field registry, load/save)
-  L10363  Tool execution + text tool-call parsing
-  L10990  Remote workspace (executor client, /connect)
-  L13384  Context meter
-  L13479  Agent (turn loop, context mgmt, tool dispatch)
-  L21735  Slash-command handlers + dispatch table
-  L21877  REPL (interactive loop, session resume)
-  L22381  Worker agent (headless --agent-run)
-  L23330  Entry (CLI arg parsing, main)
+  L2231   Lean-tools (plugin tools: discovery, manager)
+  L2634   MCP client (connection, manager, OAuth, discovery)
+  L3088   Providers (backend plugin registry)
+  L3366   Interactive pickers + menus (raw-mode UI engine)
+  L3741   Terminal styling (colors, formatting helpers)
+  L4039   Streaming + markdown render (model output)
+  L4835   Composer (pinned input line, editor, stdin)
+  L5843   Token accounting (calibrated context meter)
+  L6098   Config (dataclass, field registry, load/save)
+  L10366  Tool execution + text tool-call parsing
+  L10993  Remote workspace (executor client, /connect)
+  L13387  Context meter
+  L13482  Agent (turn loop, context mgmt, tool dispatch)
+  L21738  Slash-command handlers + dispatch table
+  L21880  REPL (interactive loop, session resume)
+  L22384  Worker agent (headless --agent-run)
+  L23333  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.146"
+__version__ = "0.10.147"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.146"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.147": [
+        "fix: after a refused or empty reply, the next message on anthropic_api could fail with API 400 'thinking.cache_control: Extra inputs are not permitted'. The cache marker now skips replies that hold only thinking.",
+    ],
     "0.10.146": [
         "Providers: if a hosted server accepts the request but sends nothing for the full gen_ttft_timeout (10 minutes by default), the turn now stops and says so instead of retrying the same long wait. Dropped connections and overloads still retry.",
     ],
