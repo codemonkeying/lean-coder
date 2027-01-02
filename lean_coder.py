@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2249   Lean-tools (plugin tools: discovery, manager)
-  L2652   MCP client (connection, manager, OAuth, discovery)
-  L3106   Providers (backend plugin registry)
-  L3384   Interactive pickers + menus (raw-mode UI engine)
-  L3759   Terminal styling (colors, formatting helpers)
-  L4057   Streaming + markdown render (model output)
-  L4853   Composer (pinned input line, editor, stdin)
-  L5869   Token accounting (calibrated context meter)
-  L6124   Config (dataclass, field registry, load/save)
-  L10409  Tool execution + text tool-call parsing
-  L11036  Remote workspace (executor client, /connect)
-  L13430  Context meter
-  L13525  Agent (turn loop, context mgmt, tool dispatch)
-  L21796  Slash-command handlers + dispatch table
-  L21941  REPL (interactive loop, session resume)
-  L22445  Worker agent (headless --agent-run)
-  L23394  Entry (CLI arg parsing, main)
+  L2253   Lean-tools (plugin tools: discovery, manager)
+  L2656   MCP client (connection, manager, OAuth, discovery)
+  L3110   Providers (backend plugin registry)
+  L3388   Interactive pickers + menus (raw-mode UI engine)
+  L3763   Terminal styling (colors, formatting helpers)
+  L4061   Streaming + markdown render (model output)
+  L4857   Composer (pinned input line, editor, stdin)
+  L5873   Token accounting (calibrated context meter)
+  L6128   Config (dataclass, field registry, load/save)
+  L10413  Tool execution + text tool-call parsing
+  L11040  Remote workspace (executor client, /connect)
+  L13434  Context meter
+  L13529  Agent (turn loop, context mgmt, tool dispatch)
+  L21800  Slash-command handlers + dispatch table
+  L21945  REPL (interactive loop, session resume)
+  L22449  Worker agent (headless --agent-run)
+  L23398  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.151"
+__version__ = "0.10.152"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,10 @@ __version__ = "0.10.151"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.152": [
+        "fix: menus dropped a key that arrived right behind another (e.g. Enter straight after an arrow)",
+        "fix: a llama.cpp server address with a login (`http://user:pass@host`) now connects, and messages never show the password",
+    ],
     "0.10.151": [
         "fix: sending a message with no provider running (e.g. after a mistyped `--provider`) crashed; it now says to use /provider or /model",
         "`--provider` is kept when a session resumes at launch, and a mistyped one no longer clears your saved provider. /load still switches",
@@ -3420,7 +3424,7 @@ def run_picker(render, on_key, height_reserve=2):
                 if res is not None:
                     return res
             _draw(False)
-            tty.setraw(fd)
+            tty.setraw(fd, termios.TCSADRAIN)   # the default drops keys already typed
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         print()

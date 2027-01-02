@@ -47,6 +47,7 @@ to the first server only. A single `host = "..."` still works, with plain ids.
 
 Free + local, like ollama - not gated behind EVAL_ALLOW_PAID.
 """
+import base64
 import http.client
 import json
 import os
@@ -155,9 +156,9 @@ def _props_ctx(base, model, timeout=3):
     divided by total_slots. None when unreadable. Router: an UNLOADED model is
     never probed, so reading the window can't trigger a 30-65s swap."""
     q = f"?model={urllib.parse.quote(model)}" if model else ""
-    for url in ((f"{base}/props{q}", f"{base}/props") if q else (f"{base}/props",)):
+    for path in ((f"/props{q}", "/props") if q else ("/props",)):
         try:
-            req = urllib.request.Request(url, headers=_headers(base), method="GET")
+            req = _request(base, path)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
         except (urllib.error.HTTPError, http.client.HTTPException, ValueError):
@@ -211,9 +212,9 @@ def _props_card(base, model, timeout=3):
     """dict of non-built-in sampling defaults the server applies, {} if it only has
     built-ins, None if /props is unreadable (unloaded router model / old server)."""
     q = f"?model={urllib.parse.quote(model)}" if model else ""
-    for url in ((f"{base}/props{q}", f"{base}/props") if q else (f"{base}/props",)):
+    for path in ((f"/props{q}", "/props") if q else ("/props",)):
         try:
-            req = urllib.request.Request(url, headers=_headers(base), method="GET")
+            req = _request(base, path)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read())
         except (urllib.error.HTTPError, http.client.HTTPException, ValueError):
@@ -271,7 +272,7 @@ def _host_entries(base, timeout=10, why=None):
     """One server's raw /v1/models entries, or None if it can't be read. `why` (a list)
     gets the HTTP status when the server did answer, with an error."""
     try:
-        req = urllib.request.Request(f"{base}/v1/models", headers=_headers(base), method="GET")
+        req = _request(base, "/v1/models")
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read())
         return [m for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
@@ -438,7 +439,16 @@ def _api_key():
     return os.environ.get("LLAMACPP_API_KEY", "")
 
 
+def _split_login(base):
+    """(URL without user:pass@, "user:pass" or ""). urllib can't open a URL with a login."""
+    scheme, _, rest = base.partition("://")
+    login, _, host = rest.rpartition("@")
+    return f"{scheme}://{host}", urllib.parse.unquote(login)
+
+
 def _key_hint(base):
+    if _split_login(base)[1]:
+        return "check the login in its URL"
     return "set LLAMACPP_API_KEY" if base == _base() else \
         "it wants an API key, but LLAMACPP_API_KEY only goes to the first server"
 
@@ -449,6 +459,16 @@ def _headers(base):
     if k:
         h["Authorization"] = f"Bearer {k}"
     return h
+
+
+def _request(base, path, data=None, key_base=None):
+    """A request to one server. A login in its own URL goes as Basic auth, in place of the
+    API key (both use the same header)."""
+    url, login = _split_login(base)
+    h = _headers(key_base or base)
+    if login:
+        h["Authorization"] = "Basic " + base64.b64encode(login.encode()).decode()
+    return urllib.request.Request(url + path, data=data, headers=h, method="POST" if data else "GET")
 
 
 class LlamaCppClient:
@@ -607,11 +627,7 @@ class LlamaCppClient:
                     kw["reasoning_effort"] = eff
             body["chat_template_kwargs"] = kw
 
-        req = urllib.request.Request(
-            f"{base}/v1/chat/completions",
-            data=json.dumps(body).encode(),
-            headers=_headers(base),
-            method="POST")
+        req = _request(base, "/v1/chat/completions", json.dumps(body).encode())
         try:
             # Quick on a dead host, patient with a live one: a router swap or a long
             # prompt can take minutes before the reply's headers.
@@ -683,8 +699,7 @@ def _host_alive(base, timeout=2.0, key=True):
     """Quick reachability probe: HTTP 200 from {base}/v1/models (the endpoint the
     client itself uses to enumerate the loaded model). False on any error/timeout."""
     try:
-        req = urllib.request.Request(f"{base.rstrip('/')}/v1/models",
-                                     headers=_headers(_base() if key else base), method="GET")
+        req = _request(base.rstrip("/"), "/v1/models", key_base=_base() if key else base)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status == 200
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
@@ -770,7 +785,7 @@ def _set_hosts(agent, cfg, urls, persist=True):
 def _set_host(agent, cfg, url, persist=True):
     """Put a new server in place of the primary. Any other servers stay."""
     _set_hosts(agent, cfg, [url] + _hosts()[1:], persist)
-    print(_lc["green"](f"llama-server host -> {url}"))
+    print(_lc["green"](f"llama-server host -> {_label(url)}"))
 
 
 def _add_host(agent, cfg, arg):
@@ -780,16 +795,16 @@ def _add_host(agent, cfg, arg):
         print(_lc["dim"]("usage: /llamacpp add <url>"))
         return
     if url in _hosts():
-        print(_lc["dim"](f"already using {url}."))
+        print(_lc["dim"](f"already using {_label(url)}."))
         return
     if not _host_alive(url, key=False):
-        print(_lc["yellow"](f"{url} isn't responding (no /v1/models)."))
+        print(_lc["yellow"](f"{_label(url)} isn't responding (no /v1/models)."))
         ask = _lc.get("ask")
         if not (ask and ask("add it anyway (e.g. it's not up yet)?")):
             print(_lc["dim"]("hosts unchanged."))
             return
     _set_hosts(agent, cfg, _hosts() + [url])
-    print(_lc["green"](f"added {url}") + _lc["dim"](" - its models are in /model"))
+    print(_lc["green"](f"added {_label(url)}") + _lc["dim"](" - its models are in /model"))
 
 
 def _find_host(arg):
@@ -889,7 +904,7 @@ def _switch_host(agent, cfg, arg):
         _use_server(agent, cfg, known)
         return
     if not _host_alive(url):
-        print(_lc["yellow"](f"{url} isn't responding (no /v1/models)."))
+        print(_lc["yellow"](f"{_label(url)} isn't responding (no /v1/models)."))
         if not (ask and ask("use it anyway (e.g. it's not up yet)?")):
             print(_lc["dim"]("host unchanged."))
             return
