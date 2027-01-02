@@ -20,21 +20,6 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlencode
 
-import sys
-
-def _dbg_swallow():
-    """Debug bucket shim: hands a swallowed exception to lean-coder's _dbg_swallow
-    (a no-op unless LEANCODER_DEBUG=1). Never raises."""
-    for _m in ("__main__", "lean_coder"):
-        _f = getattr(sys.modules.get(_m), "_dbg_swallow", None)
-        if _f and _f is not _dbg_swallow:
-            try:
-                _f(2)
-            except Exception:
-                pass
-            return
-
-
 TOOL = {
     "name": "brave_search",
     "description": "Web search: returns title/url/snippet for the top hits; web_fetch one to read it.",
@@ -42,7 +27,7 @@ TOOL = {
         "type": "object",
         "properties": {
             "query": {"type": "string"},
-            "count": {"type": "integer", "default": 8, "description": "Max results."},
+            "count": {"type": "integer", "default": 8, "description": "Max results, 1-20."},
             "freshness": {"type": "string", "description": ("Time filter: pd, pw, pm, py (past day/week/month/year) or "
                                                             "'YYYY-MM-DDtoYYYY-MM-DD'.")},
             "offset": {"type": "integer", "default": 0, "description": ("Page number 0-9 (0 = first page; "
@@ -114,14 +99,31 @@ def format_results(payload, count):
     return "\n".join(out)
 
 
+def _int_arg(args, name, default, lo, hi):
+    """Whole number in lo..hi, or `default` when not given. Anything else raises
+    ValueError, so the caller hears about it instead of getting other results."""
+    val = args.get(name)
+    if val is None or val == "":
+        return default
+    try:
+        num = int(val)
+        ok = not isinstance(val, bool) and (isinstance(val, str) or num == val) and lo <= num <= hi
+    except (TypeError, ValueError, OverflowError):
+        ok = False
+    if not ok:
+        raise ValueError(f"{name} must be a whole number from {lo} to {hi}, got {val!r}")
+    return num
+
+
 def run(args, cwd):
     query = (args.get("query") or "").strip()
     if not query:
         return "error: brave_search needs a 'query'"
     try:
-        count = max(1, min(int(args.get("count") or 8), 20))
-    except (TypeError, ValueError):
-        count = 8
+        count = _int_arg(args, "count", 8, 1, 20)
+        offset = _int_arg(args, "offset", 0, 0, 9)   # Brave: page index 0-9
+    except ValueError as e:
+        return f"error: brave_search {e}"
     key = api_key()
     if not key:
         return (f"error: brave_search needs a Brave API key - put it in "
@@ -131,12 +133,8 @@ def run(args, cwd):
     freshness = (args.get("freshness") or "").strip()
     if freshness:
         params["freshness"] = freshness
-    offset = args.get("offset")
     if offset:
-        try:
-            params["offset"] = max(0, min(9, int(offset)))   # Brave: page index 0-9
-        except (TypeError, ValueError):
-            _dbg_swallow()
+        params["offset"] = offset
     url = BRAVE_URL + "?" + urlencode(params)
     req = urllib.request.Request(url, headers={
         "Accept": "application/json",

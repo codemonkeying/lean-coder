@@ -768,22 +768,9 @@ def _set_hosts(agent, cfg, urls, persist=True):
 
 
 def _set_host(agent, cfg, url, persist=True):
-    """Make `url` the primary server. One already in the list moves to the front; a new
-    one replaces the current primary. Any other servers stay."""
-    hosts = _hosts()
-    rest = [h for h in hosts if h != url] if url in hosts else hosts[1:]
-    _set_hosts(agent, cfg, [url] + rest, persist)
+    """Put a new server in place of the primary. Any other servers stay."""
+    _set_hosts(agent, cfg, [url] + _hosts()[1:], persist)
     print(_lc["green"](f"llama-server host -> {url}"))
-
-
-def _show_hosts():
-    hosts = _hosts()
-    if len(hosts) == 1:
-        print(_lc["dim"](f"current llama-server host: {hosts[0]}"))
-        return
-    print(_lc["dim"]("llama-server hosts:"))
-    for h in hosts:
-        print(_lc["dim"](f"  {h}"))
 
 
 def _add_host(agent, cfg, arg):
@@ -805,11 +792,17 @@ def _add_host(agent, cfg, arg):
     print(_lc["green"](f"added {url}") + _lc["dim"](" - its models are in /model"))
 
 
+def _find_host(arg):
+    """The configured server `arg` names, by full URL or by the short name Tab lists."""
+    url = _norm_url(arg)
+    return next((b for b in _hosts() if url and url in (b, _norm_url(_label(b)))), None)
+
+
 def _remove_host(agent, cfg, arg):
     """/llamacpp remove <url>: stop using one of several servers."""
-    url, hosts = _norm_url(arg), _hosts()
-    if url not in hosts:
-        print(_lc["dim"](f"usage: /llamacpp remove <{' | '.join(hosts)}>"))
+    url, hosts = _find_host(arg), _hosts()
+    if not url:
+        print(_lc["dim"](f"usage: /llamacpp remove <{' | '.join(map(_label, hosts))}>"))
         return
     if len(hosts) == 1:
         print(_lc["dim"]("that's the only host - /llamacpp host <url> to change it."))
@@ -820,33 +813,80 @@ def _remove_host(agent, cfg, arg):
         model = None
     lost = bool(model) and _resolve(model)[0] == url
     _set_hosts(agent, cfg, [h for h in hosts if h != url])
-    print(_lc["green"](f"removed {url}"))
+    print(_lc["green"](f"removed {_label(url)}"))
     if lost:
         print(_lc["yellow"]("the selected llama.cpp model was on it - /model to pick another"))
 
 
+def _current_server(cfg):
+    """The server the chat is using now, or None if another provider is active."""
+    if getattr(cfg, "provider", "") != "llamacpp":
+        return None
+    model = cfg.provider_settings.get("llamacpp", {}).get("model")
+    return None if _orphan(model) else _resolve(model)[0]
+
+
+def _pick_host(cfg):
+    """Server picker (the same menu as /model), with an up/down dot. None = cancelled."""
+    hosts, up, errs = _hosts(), {}, {b: [] for b in _hosts()}
+    threads = [threading.Thread(target=lambda b=b: up.update({b: _host_entries(b, 2.0, errs[b]) is not None}),
+                                daemon=True) for b in hosts]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(3)
+    green, red, dim = _lc["green"], _lc["red"], _lc["dim"]
+    return _lc["pick_one"](
+        "llama.cpp servers" + dim("  (") + green("*") + dim(" up  ") + red("*")
+        + dim(" down; /llamacpp add <url> for another"
+              + (", host <url> to replace it)" if len(hosts) == 1 else ")")),
+        hosts, current=_current_server(cfg),
+        labels=[(green("*") if up.get(b) else _lc["yellow"]("*") if errs[b] else red("*"))
+                + " " + _label(b) + (dim(f"  HTTP {errs[b][0]}") if errs[b] else "") for b in hosts])
+
+
+def _use_server(agent, cfg, base):
+    """Switch the chat to a model on a configured server: its only model, else ask."""
+    err = []
+    entries = _host_entries(base, _MULTI_TIMEOUT, err)
+    if not entries:
+        why = "lists no models" if entries is not None else "isn't responding"
+        if err:
+            why = f"answered HTTP {err[0]}" + (f" ({_key_hint(base)})" if err[0] in (401, 403) else "")
+        print(_lc["yellow"](f"{_label(base)} {why} - nothing changed."))
+        return
+    _DOWN.pop(base, None)        # it just answered: /model must not skip it
+    names = [_shown(base, m["id"], _hosts()) for m in entries]
+    name = names[0]
+    if len(names) > 1:
+        now = cfg.provider_settings.get("llamacpp", {}).get("model")
+        on = getattr(cfg, "provider", "") == "llamacpp" and now
+        name = _lc["pick_one"](
+            f"models on {_label(base)}" + _lc["dim"]("  (") + _lc["green"]("*") + _lc["dim"](" loaded)"),
+            names, current=_shown(*_resolve(now), _hosts()) if on else None,
+            labels=[(_lc["green"]("*") if _entry_status(m) == "loaded" else " ") + " " + m["id"]
+                    for m in entries])
+    if name:
+        _lc["handle_model_command"](agent, cfg, f"llamacpp:{name}")
+
+
 def _switch_host(agent, cfg, arg):
-    """Set the active llama-server base URL. With no arg, show the current host and
-    prompt for a new one. Probes the target BEFORE committing so a typo or a dead box
-    isn't silently adopted: an unreachable host asks 'use anyway?' (it may just not be
-    up yet), otherwise the host is left unchanged."""
+    """Switch server. No arg opens the picker. One already configured: pick a model on it
+    (the server order stays). A new one replaces the primary: probed BEFORE committing so a
+    typo or a dead box isn't silently adopted (an unreachable host asks 'use anyway?')."""
     ask = _lc.get("ask")
     if not arg:
-        _show_hosts()
-        if not ask:
-            print(_lc["dim"]("usage: /llamacpp host|add|remove <url>"))
-            return
-        arg = ask("new host (blank = keep current)?", default="") if _accepts_default(ask) \
-            else ask("new host (blank = keep current)?")
-        if not (arg or "").strip():
-            print(_lc["dim"]("host unchanged."))
-            return
+        base = _pick_host(cfg)
+        if base:
+            _use_server(agent, cfg, base)
+        return
     url = _norm_url(arg)
     if not url:
         print(_lc["red"](f"'{arg}' is not a usable host (need a name, host:port, or URL)."))
         return
-    if url.rstrip("/") == _base():
-        print(_lc["dim"](f"already on {url}."))
+    known = _find_host(arg)
+    if known:
+        _use_server(agent, cfg, known)
         return
     if not _host_alive(url):
         print(_lc["yellow"](f"{url} isn't responding (no /v1/models)."))
@@ -856,21 +896,13 @@ def _switch_host(agent, cfg, arg):
     _set_host(agent, cfg, url)
 
 
-def _accepts_default(fn):
-    """True if the injected _ask supports a default= kwarg (varies by core version)."""
-    try:
-        import inspect
-        return "default" in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 def _handle_llamacpp(agent, cfg, arg):
     """/llamacpp [host|add|remove [url]] - manage the llama-server connection(s).
 
-    bare /llamacpp        -> show current host(s), prompt for a new primary
+    bare /llamacpp        -> server picker, then a model on that server
     /llamacpp host        -> same (explicit)
-    /llamacpp host <url>  -> set the primary base URL (probed, persisted)
+    /llamacpp host <url>  -> a configured server: pick a model on it. A new one: replaces
+                             the primary base URL (probed, persisted)
     /llamacpp add <url>   -> use another server too; /model lists all their models
     /llamacpp remove <url>
     /llamacpp <url>       -> shorthand: treat a bare URL/name as a host set
@@ -896,9 +928,12 @@ def _handle_llamacpp(agent, cfg, arg):
         _switch_host(agent, cfg, arg)
 
 
-def _llamacpp_completer(agent, cfg):
-    """Tab targets for /llamacpp: its verbs."""
-    return ["host", "add", "remove"]
+def _llamacpp_completer(agent, cfg, sub=""):
+    """Tab targets for /llamacpp: its verbs and servers, then servers after host/remove."""
+    hosts = [_label(b) for b in _hosts()]
+    if not sub:
+        return ["host", "add", "remove"] + hosts
+    return hosts if sub in ("host", "remove") else []
 
 
 def setup(lc, cfg):
@@ -928,5 +963,5 @@ def setup(lc, cfg):
     reg = lc.get("register_command")
     if reg:
         reg("/llamacpp", _handle_llamacpp,
-            "llama-server: host|add|remove [url] (no arg = show/set the base URL)",
+            "llama-server: host|add|remove [url] (no arg = pick server+model)",
             completer=_llamacpp_completer)

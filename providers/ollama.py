@@ -60,7 +60,7 @@ _INJECT = {   # module name -> provider API name (see core's provider_api())
     "green": "green", "red": "red", "yellow": "yellow", "dim": "dim", "bold": "bold",
     "blue": "blue", "Spinner": "Spinner", "THINK_FRAMES": "THINK_FRAMES", "GLYPH": "GLYPH",
     "MarkdownStream": "MarkdownStream", "parse_text_tool_calls": "parse_text_tool_calls",
-    "_TurnAbort": "TurnAbort", "_menu_index": "menu_index", "pick_model_menu": "pick_model_menu",
+    "_TurnAbort": "TurnAbort", "_menu_index": "menu_index", "pick_model_menu": "pick_model_menu", "pick_one": "pick_one",
     "model_available": "model_available", "_norm_host": "norm_host", "resolve_host": "resolve_host",
     "host_label": "host_label", "valid_host": "valid_host", "_ask": "ask",
     "save_config": "save_config", "_TTY": "TTY", "stream_tiered": "stream_tiered",
@@ -214,7 +214,7 @@ def _probe_all(urls, probe=host_alive, timeout: float = 2.0) -> dict:
 
 
 def pick_host_menu(machines, current, probe=host_alive, prompt=input, pool=None):
-    """Numbered host picker with a live reachability dot. Lists known machines,
+    """Host picker (the same menu as /model) with a live reachability dot. Lists known machines,
     the priority-pool hosts (cfg.hosts - a bare `hosts = [...]` list with no
     [machines] names), and the current host; probes them in parallel and returns
     the chosen base URL (or None on cancel). `probe`/`prompt` injectable for tests."""
@@ -235,24 +235,16 @@ def pick_host_menu(machines, current, probe=host_alive, prompt=input, pool=None)
             seen.add(nu)
     cur = _norm_host(current) if current else None
     if cur and cur not in seen:
-        items.append(("(current)", cur))
+        items.append((cur, cur))
         seen.add(cur)
     if not items:
         print(dim("no known hosts; use /ollama host <url> or add [machines] to the config."))
         return None
     status = _probe_all([u for _, u in items], probe)
-    print(bold("hosts:") + dim("  (" + green("*") + " up  " + red("*") + " down)"))
-    for i, (name, url) in enumerate(items, 1):
-        mark = dim("  (current)") if url == cur else ""
-        print(f"  {i}) {_status_dot(status.get(url, False))} {name}  {dim(url)}{mark}")
-    print("  0) cancel")
-    try:
-        sel = prompt("choice: ")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return None
-    idx = _menu_index(sel, len(items))
-    return items[idx][1] if idx is not None else None
+    return pick_one("ollama hosts" + dim("  (") + green("*") + dim(" up  ") + red("*") + dim(" down)"),
+                    [u for _, u in items], current=cur, prompt=prompt,
+                    labels=[f"{_status_dot(status.get(u, False))} {n}" + ("" if n == u else dim(f"  {u}"))
+                            for n, u in items])
 
 
 # ----------------------------------------------------------------------------
@@ -1102,10 +1094,21 @@ def _handle_ollama(agent, cfg, arg):
         _switch_host(agent, cfg, arg)
 
 
-def _ollama_completer(agent, cfg):
-    """Tab targets: the subcommands, then known host names/urls (so `/ollama <Tab>`
-    offers hosts directly - the common case - alongside the verbs)."""
-    return ["host", "model", "failover", "reset", "priority"] + list(cfg.machines)
+def _host_names(cfg):
+    """Every known host as you'd type it: its [machines] name, else host:port. No network."""
+    names = {_norm_host(u): n for n, u in cfg.machines.items()}
+    for u in [*cfg.hosts, cfg.host]:
+        if u:
+            names.setdefault(_norm_host(u), _norm_host(u).removeprefix("http://"))
+    return list(names.values())
+
+
+def _ollama_completer(agent, cfg, sub=""):
+    """Tab targets: the subcommands and known hosts, then hosts again after `host` and
+    `priority`."""
+    if not sub:
+        return ["host", "model", "failover", "reset", "priority"] + _host_names(cfg)
+    return _host_names(cfg) if sub.split()[0] in ("host", "priority") else []
 
 
 def setup(lc, cfg):

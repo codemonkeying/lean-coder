@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2234   Lean-tools (plugin tools: discovery, manager)
-  L2637   MCP client (connection, manager, OAuth, discovery)
-  L3091   Providers (backend plugin registry)
-  L3369   Interactive pickers + menus (raw-mode UI engine)
-  L3744   Terminal styling (colors, formatting helpers)
-  L4042   Streaming + markdown render (model output)
-  L4838   Composer (pinned input line, editor, stdin)
-  L5854   Token accounting (calibrated context meter)
-  L6109   Config (dataclass, field registry, load/save)
-  L10377  Tool execution + text tool-call parsing
-  L11004  Remote workspace (executor client, /connect)
-  L13398  Context meter
-  L13493  Agent (turn loop, context mgmt, tool dispatch)
-  L21749  Slash-command handlers + dispatch table
-  L21891  REPL (interactive loop, session resume)
-  L22395  Worker agent (headless --agent-run)
-  L23344  Entry (CLI arg parsing, main)
+  L2249   Lean-tools (plugin tools: discovery, manager)
+  L2652   MCP client (connection, manager, OAuth, discovery)
+  L3106   Providers (backend plugin registry)
+  L3384   Interactive pickers + menus (raw-mode UI engine)
+  L3759   Terminal styling (colors, formatting helpers)
+  L4057   Streaming + markdown render (model output)
+  L4853   Composer (pinned input line, editor, stdin)
+  L5869   Token accounting (calibrated context meter)
+  L6124   Config (dataclass, field registry, load/save)
+  L10409  Tool execution + text tool-call parsing
+  L11036  Remote workspace (executor client, /connect)
+  L13430  Context meter
+  L13525  Agent (turn loop, context mgmt, tool dispatch)
+  L21796  Slash-command handlers + dispatch table
+  L21941  REPL (interactive loop, session resume)
+  L22445  Worker agent (headless --agent-run)
+  L23394  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.148"
+__version__ = "0.10.151"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,21 @@ __version__ = "0.10.148"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.151": [
+        "fix: sending a message with no provider running (e.g. after a mistyped `--provider`) crashed; it now says to use /provider or /model",
+        "`--provider` is kept when a session resumes at launch, and a mistyped one no longer clears your saved provider. /load still switches",
+        "/llamacpp: a server that refuses the API key says so instead of showing as down, and remove accepts the names Tab lists",
+    ],
+    "0.10.150": [
+        "/llamacpp: pick a server, then a model on it, from the same menu as /model. Tab lists the servers",
+        "/ollama: the host menu is now the arrow-key one, and Tab lists your hosts",
+        "`/llamacpp host <url>` for a server you already have switches to it and keeps the server order",
+    ],
+    "0.10.149": [
+        "`--provider ollama` now starts Ollama; before, a logged-in hosted provider could start instead",
+        "a `--provider` that isn't enabled is reported, and nothing else is started in its place",
+        "brave_search reports a bad count or offset instead of ignoring it",
+    ],
     "0.10.148": [
         "fix: holding backspace on a slow terminal (e.g. a phone) could type square characters instead of deleting. Backspaces that arrive bunched together now delete, and pastes drop raw control characters.",
     ],
@@ -6433,6 +6448,8 @@ class Config:
     hosts: list = field(default_factory=list)  # tiered failover list (priority order)
     host_models: dict = field(default_factory=dict)  # per-host default model (url -> model)
     model_explicit: bool = False     # model came from --model / env (skip per-host override)
+    provider_explicit: bool = False  # provider came from --provider (never swapped for another)
+    provider_saved: str = ""         # config.toml's provider behind --provider: saved while none runs
     launch_model: dict = field(default_factory=dict)  # provider -> {want, saved}: a --model/env
                                      # model is for this session; saves write `saved` instead
     machines: dict = field(default_factory=dict)  # memorable name -> url alias map
@@ -6891,7 +6908,7 @@ def _emit_scalars(cfg) -> list:
 # runtime-only ceiling; `incognito` a session trace we won't record; `think` a
 # per-session send flag; `cwd`/`model_explicit`/`auto_num_ctx` are derived at launch.
 _EPHEMERAL_KEYS = frozenset((
-    "composer", "leash", "incognito", "think", "cwd", "model_explicit", "launch_model", "auto_num_ctx",
+    "composer", "leash", "incognito", "think", "cwd", "model_explicit", "provider_explicit", "provider_saved", "launch_model", "auto_num_ctx",
     "tool_allowlist",     # runtime-only per-worker tool grant; never persisted (a fresh
                           # launch must default to the full surface, like leash)
     "worker_depth", "worker_child_budget", "worker_taskboard",
@@ -7056,7 +7073,9 @@ def load_config(args) -> Config:
     # workers and anyone pinning a backend at launch). Validated against enabled set
     # after providers_enabled is resolved below.
     if getattr(args, "provider", None):
+        cfg.provider_saved = cfg.provider
         cfg.provider = args.provider.strip()
+        cfg.provider_explicit = bool(cfg.provider)
     # [providers.<name>] tables: each is that provider's saved model / window /
     # settings (thinking, effort, and any custom knobs). Kept verbatim so a
     # provider can persist things core doesn't need to understand.
@@ -7367,8 +7386,9 @@ def save_config(cfg: Config, quiet: bool = False):
             # ALL defaults (wiping global compact_soft/hard too -> the "95%" reset).
             lines.append(f"[compact_overrides.{_toml_value(_m)}]")
             lines += [f"{k} = {_toml_value(v)}" for k, v in _ov.items()]
-    if cfg.provider and cfg.provider != "ollama":
-        lines.insert(2, f'provider = "{cfg.provider}"')   # just after model line
+    provider = cfg.provider or cfg.provider_saved   # a --provider that didn't start isn't a choice
+    if provider and provider != "ollama":
+        lines.insert(2, f'provider = "{provider}"')   # just after model line
     # ollama is the default provider; omit the line for it (a bare config still
     # boots on ollama). A non-default active provider is written so it comes back.
     # [providers.<name>] tables: the per-backend model + settings. num_ctx is
@@ -7669,6 +7689,18 @@ def save_session(messages, cfg, name: str, remote=None, pinned_plan="", notes=No
     except Exception:
         _dbg_swallow()
     path = _session_path(safe)
+    if not cfg.provider:
+        # Nothing running (e.g. a mistyped --provider): "" would load as Ollama, so keep the
+        # backend this session already had, else the saved default.
+        try:
+            old = json.loads(path.read_text()).get("meta", {})
+        except (OSError, ValueError, AttributeError):
+            old = {}
+        if old.get("provider"):
+            meta.update({k: old[k] for k in ("provider", "model", "host") if k in old})
+        elif cfg.provider_saved:
+            meta.update(provider=cfg.provider_saved,
+                        model=cfg.provider_settings.get(cfg.provider_saved, {}).get("model") or "")
     _atomic_write_text(path, json.dumps(_session_envelope(messages, meta), indent=2))
     return path, meta
 
@@ -16124,6 +16156,8 @@ class Agent:
         (e.g. a tier-gated model left in the config), print a
         clear message and retry with the next model the backend offers instead of
         failing the whole turn. The fallback autosaves with the rest of config."""
+        if self.client is None:
+            raise RuntimeError("no provider is running - /provider or /model to pick one")
         tried = set()
         while True:
             try:
@@ -19142,17 +19176,21 @@ def handle_save_command(agent, cfg, arg):
         print(dim(f"  now autosaving into '{path.stem}'"))
 
 
-def _restore_backend_for(agent, cfg, meta):
+def _restore_backend_for(agent, cfg, meta, launch=False):
     """Switch the live backend to match a loaded session's saved provider + model,
     so a chat loads back onto the backend it ran on. Returns a short human note, or
     "" if nothing changed. Never raises - a provider that won't activate
     (unregistered, logged out, down) degrades to a note telling the user to /model.
     Legacy sessions saved provider="" (the old native Ollama); that maps to the
-    bundled "ollama" provider now."""
+    bundled "ollama" provider now. `launch`: resuming at startup, where --provider wins
+    over the session's provider (a later /load is a fresh choice and does switch)."""
     want = (meta.get("provider") or "").strip() or "ollama"
     model = (meta.get("model") or "").strip()
     saved_host = (meta.get("host") or "").strip()
     cur = cfg.provider or ""
+    if launch and cfg.provider_explicit and want != cur:
+        return (f"note: session was on '{want}' - "
+                + (f"staying on '{cur}' (--provider)." if cur else "/provider or /model to pick one."))
     # For ollama, the SESSION HOST is part of the backend identity: a chat on
     # 192.0.2.28 must reload onto 192.0.2.28, not snap back to whatever host is
     # current. Restore it before activation so the model list / ctx detection
@@ -19253,7 +19291,7 @@ def _print_session_tail(messages, n: int = 4, width: int = 100):
     _render_message_tail(messages, n=n, width=width, hint=True, chat_only=True)
 
 
-def _restore_session_state(agent, cfg, meta):
+def _restore_session_state(agent, cfg, meta, launch=False):
     """Restore a loaded session's full working state onto the live config: backend +
     model (via _restore_backend_for), then the per-session perms/settings - leash,
     approval, thinking, effort. A field MISSING from meta (older or brand-new session)
@@ -19262,7 +19300,7 @@ def _restore_session_state(agent, cfg, meta):
     (not persisted to config.toml) so two windows on one box can hold different
     ceilings. Returns a summary dict for the load read-out, flagging any leash
     escalation (design: apply + loud notice, never a silent raise)."""
-    note = _restore_backend_for(agent, cfg, meta)          # backend + model
+    note = _restore_backend_for(agent, cfg, meta, launch)  # backend + model
 
     # Restore the pinned plan (GOAL + TODO) BEFORE agent.restore() rebuilds the
     # system prompt, so the plan rides the rebuilt prompt. Absent in older sessions
@@ -20523,11 +20561,20 @@ def _maybe_autostart_provider(agent, cfg):
     or a registered provider whose autostart() asks for it. Returns the active
     spec, or None only if no backend could be started (every provider disabled).
     Never raises: on a failure it falls back to the bundled ollama provider."""
+    # --provider is used as given, ollama included: if it isn't enabled, say so and
+    # start nothing rather than quietly using a different backend.
+    if cfg.provider_explicit and cfg.provider not in _providers:
+        why = (f"--provider '{cfg.provider}' is not an enabled provider "
+               f"(enabled: {', '.join(sorted(_providers)) or 'none'})")
+        print(yellow(why))
+        agent._provider_fail_reason = why
+        cfg.provider = ""
+        return None
     # Precedence: an explicit non-ollama config provider, then a non-ollama
     # autostart() (so a hosted provider with live auth beats the ollama default),
     # then the configured provider (incl. ollama), then the bundled ollama floor.
-    want = cfg.provider if (cfg.provider and cfg.provider != "ollama"
-                            and cfg.provider in _providers) else ""
+    want = cfg.provider if (cfg.provider in _providers
+                            and (cfg.provider != "ollama" or cfg.provider_explicit)) else ""
     if not want:
         for name, spec in _providers.items():
             if name == "ollama":
@@ -21843,7 +21890,10 @@ def _resume_into(agent, cfg, name):
     'resumed ...' wording differ, and those stay at each call site."""
     data = load_session(name)
     meta = data.get("meta", {})
-    _restore_session_state(agent, cfg, meta)      # backend/model/perms
+    other = ((meta.get("provider") or "").strip() or "ollama") != cfg.provider
+    state = _restore_session_state(agent, cfg, meta, launch=True)   # backend/model/perms
+    if cfg.provider_explicit and other:
+        print(yellow(f"  {state['backend_note']}"))
     msgs = data.get("messages", [])
     n = agent.restore(msgs)
     # Continue IN the resumed session (named or auto-): further work autosaves back into
