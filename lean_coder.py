@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2231   Lean-tools (plugin tools: discovery, manager)
-  L2634   MCP client (connection, manager, OAuth, discovery)
-  L3088   Providers (backend plugin registry)
-  L3366   Interactive pickers + menus (raw-mode UI engine)
-  L3741   Terminal styling (colors, formatting helpers)
-  L4039   Streaming + markdown render (model output)
-  L4835   Composer (pinned input line, editor, stdin)
-  L5843   Token accounting (calibrated context meter)
-  L6098   Config (dataclass, field registry, load/save)
-  L10366  Tool execution + text tool-call parsing
-  L10993  Remote workspace (executor client, /connect)
-  L13387  Context meter
-  L13482  Agent (turn loop, context mgmt, tool dispatch)
-  L21738  Slash-command handlers + dispatch table
-  L21880  REPL (interactive loop, session resume)
-  L22384  Worker agent (headless --agent-run)
-  L23333  Entry (CLI arg parsing, main)
+  L2234   Lean-tools (plugin tools: discovery, manager)
+  L2637   MCP client (connection, manager, OAuth, discovery)
+  L3091   Providers (backend plugin registry)
+  L3369   Interactive pickers + menus (raw-mode UI engine)
+  L3744   Terminal styling (colors, formatting helpers)
+  L4042   Streaming + markdown render (model output)
+  L4838   Composer (pinned input line, editor, stdin)
+  L5854   Token accounting (calibrated context meter)
+  L6109   Config (dataclass, field registry, load/save)
+  L10377  Tool execution + text tool-call parsing
+  L11004  Remote workspace (executor client, /connect)
+  L13398  Context meter
+  L13493  Agent (turn loop, context mgmt, tool dispatch)
+  L21749  Slash-command handlers + dispatch table
+  L21891  REPL (interactive loop, session resume)
+  L22395  Worker agent (headless --agent-run)
+  L23344  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.147"
+__version__ = "0.10.148"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,9 @@ __version__ = "0.10.147"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.148": [
+        "fix: holding backspace on a slow terminal (e.g. a phone) could type square characters instead of deleting. Backspaces that arrive bunched together now delete, and pastes drop raw control characters.",
+    ],
     "0.10.147": [
         "fix: after a refused or empty reply, the next message on anthropic_api could fail with API 400 'thinking.cache_control: Extra inputs are not permitted'. The cache marker now skips replies that hold only thinking.",
     ],
@@ -5013,6 +5016,8 @@ class Composer:
         de-arms a pending confirm (buffer becomes non-empty), so pasted 'y' can't
         action a y/N. Returns 'paste'."""
         text = text.replace("\r\n", "\n").replace("\r", "\n")
+        # raw control characters only ever show as boxes; keep newline and tab
+        text = "".join(c for c in text if c in "\n\t" or (c >= " " and c != "\x7f"))
         self.buf = self.buf[:self.cur] + text + self.buf[self.cur:]
         self.cur += len(text)
         return "paste"
@@ -5502,6 +5507,12 @@ class Composer:
                 literal.append(payload)
             elif kind == "key":
                 self.feed_key(payload)           # arrows / edit keys / Tab
+                changed = True
+            elif burst and payload in ("\x7f", "\b"):
+                if literal:                      # held backspace arriving bunched up
+                    self.feed_paste("".join(literal))   # (slow terminal): delete, in order
+                    literal = []
+                self.feed(payload)
                 changed = True
             elif burst:
                 literal.append(payload)          # bursted plain chars -> literal
