@@ -6,23 +6,23 @@ Design priority: lean context usage. Small system prompt, one-line tool
 schemas, truncated tool results. See README.md.
 
 === FILE MAP (regen: tools/gen_section_index.py) ===
-  L2253   Lean-tools (plugin tools: discovery, manager)
-  L2656   MCP client (connection, manager, OAuth, discovery)
-  L3110   Providers (backend plugin registry)
-  L3388   Interactive pickers + menus (raw-mode UI engine)
-  L3763   Terminal styling (colors, formatting helpers)
-  L4061   Streaming + markdown render (model output)
-  L4857   Composer (pinned input line, editor, stdin)
-  L5873   Token accounting (calibrated context meter)
-  L6128   Config (dataclass, field registry, load/save)
-  L10413  Tool execution + text tool-call parsing
-  L11040  Remote workspace (executor client, /connect)
-  L13434  Context meter
-  L13529  Agent (turn loop, context mgmt, tool dispatch)
-  L21800  Slash-command handlers + dispatch table
-  L21945  REPL (interactive loop, session resume)
-  L22449  Worker agent (headless --agent-run)
-  L23398  Entry (CLI arg parsing, main)
+  L2259   Lean-tools (plugin tools: discovery, manager)
+  L2662   MCP client (connection, manager, OAuth, discovery)
+  L3116   Providers (backend plugin registry)
+  L3394   Interactive pickers + menus (raw-mode UI engine)
+  L3769   Terminal styling (colors, formatting helpers)
+  L4067   Streaming + markdown render (model output)
+  L4863   Composer (pinned input line, editor, stdin)
+  L5879   Token accounting (calibrated context meter)
+  L6134   Config (dataclass, field registry, load/save)
+  L10419  Tool execution + text tool-call parsing
+  L11046  Remote workspace (executor client, /connect)
+  L13440  Context meter
+  L13535  Agent (turn loop, context mgmt, tool dispatch)
+  L21806  Slash-command handlers + dispatch table
+  L21951  REPL (interactive loop, session resume)
+  L22455  Worker agent (headless --agent-run)
+  L23404  Entry (CLI arg parsing, main)
 === END FILE MAP ===
 """
 
@@ -158,7 +158,7 @@ def _precompact_name(origin: str, existing) -> str:
 # it has LOWER precedence than the same core release (1.2.0), per SemVer. source_hash()
 # (below) is the exact-content fingerprint /connect uses to skip a redundant re-push -
 # a different axis (any byte change), so the two are intentionally separate.
-__version__ = "0.10.152"
+__version__ = "0.10.154"
 
 # Release notes shown once after an update (see _release_notes_since / repl startup).
 # Keyed by version string; each value is a short list of user-facing highlights. Kept
@@ -166,6 +166,12 @@ __version__ = "0.10.152"
 # whenever __version__ bumps with a change worth surfacing; omit purely internal releases.
 # Newest first is not required (we sort by version), but keep it tidy that way anyway.
 RELEASE_NOTES = {
+    "0.10.154": [
+        "fix: the background-task limit counts only this window's own tasks (not other windows' or workers), and the error lists what is running",
+    ],
+    "0.10.153": [
+        "fix: a llama.cpp model that isn't loaded yet shows its real context size instead of 32k",
+    ],
     "0.10.152": [
         "fix: menus dropped a key that arrived right behind another (e.g. Enter straight after an arrow)",
         "fix: a llama.cpp server address with a login (`http://user:pass@host`) now connects, and messages never show the password",
@@ -6399,7 +6405,7 @@ class Config:
                                      # is handed back (narrow scope or use background). 0 = disabled.
                                      # Long-by-design tools opt out (no_timeout); run_command has its
                                      # own command_timeout tier. See _dispatch / UNBOUNDED_TOOLS.
-    bg_max_concurrent: int = 5       # max background tasks at once (0 = unlimited)
+    bg_max_concurrent: int = 5       # max background tasks per session (0 = unlimited)
     worker_max_concurrent: int = 10   # dispatch_worker: max worker agents alive at once (0 = unlimited)
     worker_idle_timeout: int = 1800  # dispatch_worker: worker lease secs; unattended self-kill
     worker_max_iterations: int = 200  # dispatch_worker: highest budget a dispatch may ask for
@@ -17891,7 +17897,7 @@ _SETTINGS_FIELDS = [
     ("tool_timeout", "wedge tripwire (s) for an in-process tool; long-by-design tools opt out", "int"),
     ("ask_timeout", "ask_user_to_run: secs with no keypress before it becomes the waiting command (/user_to_run; 0 = never)", "int"),
     ("max_iterations", "max tool-call rounds per turn (0 = unlimited)", "int"),
-    ("bg_max_concurrent", "max background tasks (0 = unlimited)", "int"),
+    ("bg_max_concurrent", "max background tasks per session (0 = unlimited)", "int"),
     ("worker_max_concurrent", "max worker agents at once (0 = unlimited)", "int"),
     ("worker_idle_timeout", "worker lease timeout (s); unattended self-kill", "int"),
     ("ask_user_to_run", "ask_user_to_run tool", "bool"),

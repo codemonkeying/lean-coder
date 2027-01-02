@@ -677,10 +677,15 @@ class Tools:
         if serr:
             return serr
         cap = self.cfg.bg_max_concurrent
-        if cap and len(_bg_running(kind=None)) >= cap:
-            return (f"error: at the background-task limit ({cap} running). Free a slot by "
-                    f"stopping a finished/unneeded one with background(action='kill', pid=...) "
-                    f"(background() lists them), then retry.")
+        # Only this session's own tasks: it can't see or stop another window's, and workers
+        # have their own limit (worker_max_concurrent).
+        mine = _bg_running(owner=os.getpid()) if cap else []
+        if cap and len(mine) >= cap:
+            rows = "\n".join(f"  pid {r.get('pid')}  {' '.join(str(r.get('cmd', '?')).split())[:100]}"
+                             for r in mine)
+            return (f"error: at the background-task limit ({len(mine)} running, max {cap}):\n{rows}\n"
+                    f"Wait for one to finish, or stop one you don't need with "
+                    f"background(action='kill', pid=...), then retry.")
         def _posint(v):
             try:
                 n = int(v)

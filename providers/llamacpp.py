@@ -76,7 +76,7 @@ def _dbg_swallow():
 _PROVIDER    = "llamacpp"
 _DEFAULT_HOST = "http://127.0.0.1:8080"
 
-_CTX_DEFAULT = 32_768        # fallback when /props can't give a real n_ctx
+_CTX_DEFAULT = 32_768        # fallback when the server gives no window
 # cfg.think level -> chat_template_kwargs.reasoning_effort (qwen3.8: low/medium/xhigh).
 _EFFORT    = {"low": "low", "medium": "medium", "med": "medium",
               "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
@@ -136,15 +136,22 @@ def _entry_status(m):
     return st.lower() if isinstance(st, str) and st else None
 
 
+def _entry_ctx(m):
+    """A /v1/models entry's `context_length` (router mode: the per-request window, given
+    from the preset while the model is unloaded), or None."""
+    n = m.get("context_length")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+
+
 # Last model this process sent to the server: a different one means a possible
 # router swap, so we probe its status once and warn about the load wait.
 _LAST_SENT = None
 
 
-# Context window per (host, model), read from /props. Real values cache for good;
-# a miss (unloaded router model, old server, network) caches the fallback for
+# Context window per (host, model). A loaded model's /props value caches for good; an
+# unloaded one's listed window, or the fallback on a miss, caches for
 # _CTX_RETRY s so the per-render status bar never stalls on a down host. A reply
-# from the model (it's loaded now) drops a fallback entry so the next read is real.
+# from the model (it's loaded now) drops such an entry so the next read is real.
 _CTX_CACHE = {}
 _CTX_RETRY = 300.0
 
@@ -178,7 +185,8 @@ def _props_ctx(base, model, timeout=3):
 
 
 def _ctx_window(model):
-    """Cached real window for `model` on its server, else _CTX_DEFAULT."""
+    """Cached window for `model` on its server: /props if it's loaded, else the one the
+    model list gives, else _CTX_DEFAULT."""
     import time as _t
     base, model = _resolve(model)
     key = (base, model or "")
@@ -186,14 +194,15 @@ def _ctx_window(model):
     if hit and (hit[1] is None or _t.monotonic() < hit[1]):
         return hit[0]
     n = None
-    known, st = _probe(base, model)
+    known, st, listed = _probe(base, model)
     if known and st in (None, "loaded"):   # single-model server (no status) or loaded
         n = _props_ctx(base, model)
     if n:
         _CTX_CACHE[key] = (n, None)
         return n
-    _CTX_CACHE[key] = (_CTX_DEFAULT, _t.monotonic() + (_CTX_RETRY if known else _CTX_RETRY_DOWN))
-    return _CTX_DEFAULT
+    n = listed or _CTX_DEFAULT
+    _CTX_CACHE[key] = (n, _t.monotonic() + (_CTX_RETRY if known else _CTX_RETRY_DOWN))
+    return n
 
 
 # Sampling card per (host, model): what llama-server applies when a request OMITS a
@@ -240,7 +249,7 @@ def _server_card(model):
     hit = _SAMP_CACHE.get(key)
     if hit and (hit[1] is None or _t.monotonic() < hit[1]):
         return hit[0]
-    known, st = _probe(base, model)
+    known, st, _ = _probe(base, model)
     card = _props_card(base, model) if known and st in (None, "loaded") else None
     # A router preset that isn't loaded yet can't be read without a swap: retry later.
     _SAMP_CACHE[key] = (card, None if card is not None else
@@ -386,20 +395,22 @@ def _fail_if_unreachable(base, cfg):
 
 
 def _probe(base, raw):
-    """(known, status) of a model on its server; status None without router mode. known is
-    False when the server is down or lists other models (never for a single server)."""
+    """(known, status, listed window) of a model on its server; status None without router
+    mode, window None if the list doesn't give one. known is False when the server is
+    down or lists other models (never for a single server)."""
     if not (_CFG and raw):
-        return True, None
+        return True, None, None
     several = len(_hosts()) > 1
     if several and base in _DOWN:       # until /model or a send reaches it again: the
-        return False, None              # status line must not wait on a dead box
+        return False, None, None        # status line must not wait on a dead box
     got = _host_entries(base, 3)
-    st = next((_entry_status(m) for m in got or [] if m["id"] == raw), None)
+    m = next((m for m in got or [] if m["id"] == raw), None)
+    st, ctx = (_entry_status(m), _entry_ctx(m)) if m else (None, None)
     if not several:
-        return True, st
+        return True, st, ctx
     if got is None:
         _DOWN[base] = time.monotonic() + _DOWN_RETRY
-    return any(m["id"] == raw for m in got or []), st
+    return m is not None, st, ctx
 
 
 def _all_entries():
@@ -633,7 +644,7 @@ class LlamaCppClient:
             # prompt can take minutes before the reply's headers.
             with _lc["open_tiered"](req, self.cfg) as resp:
                 out = self._consume(resp, should_abort, tools)
-                # It answered, so it's loaded: drop a fallback window cached while it
+                # It answered, so it's loaded: drop a window cached while it
                 # was unloaded so the next read gets the real n_ctx.
                 _ck = (base, raw or "")
                 if _CTX_CACHE.get(_ck, (0, None))[1] is not None:
